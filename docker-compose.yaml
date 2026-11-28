@@ -21,6 +21,11 @@
       - MINIO_ENDPOINT=${MINIO_ENDPOINT}
       - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY}
       - MINIO_SECRET_KEY=${MINIO_SECRET_KEY}
+
+      # One Iceberg REST catalog shared by bronze / silver / gold.
+      - ICEBERG_CATALOG=${ICEBERG_CATALOG:-lakehouse}
+      - ICEBERG_REST_URI=${ICEBERG_REST_URI:-http://iceberg-rest:8181}
+      - ICEBERG_WAREHOUSE=${ICEBERG_WAREHOUSE:-s3://hmd-lakehouse/warehouse}
       - POWERBI_DATASET_ID=${POWERBI_DATASET_ID}
       - POWERBI_WORKSPACE_ID=${POWERBI_WORKSPACE_ID}
       - POWERBI_CLIENT_ID=${POWERBI_CLIENT_ID}
@@ -49,6 +54,8 @@
         condition: service_healthy
       minio:
         condition: service_healthy
+      iceberg-rest:
+        condition: service_healthy
       redis:
         condition: service_healthy
 
@@ -62,6 +69,14 @@
         - POSTGRES_DB=${POSTGRES_DB}
       volumes:
         - postgres-db-volume:/var/lib/postgresql/data
+      deploy:
+        resources:
+          reservations:
+            cpus: '0.5'
+            memory: 512M
+          limits:
+            cpus: '2'
+            memory: 2G
       healthcheck:
         test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
         interval: 5s
@@ -73,6 +88,14 @@
       container_name: hmd_lakehouse_redis
       ports:
         - "6379:6379"
+      deploy:
+        resources:
+          reservations:
+            cpus: '0.25'
+            memory: 128M
+          limits:
+            cpus: '0.5'
+            memory: 512M
       healthcheck:
         test: ["CMD", "redis-cli", "ping"]
         interval: 5s
@@ -80,21 +103,65 @@
       restart: always
     
     minio:
-      image: minio/minio:latest
+      image: minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
       container_name: hmd_lakehouse_minio
       ports:
         - "9000:9000"
         - "9001:9001"
       environment:
-        - MINIO_ROOT_USER=${MINIO_ACCESS_KEY:-minioadmin}
-        - MINIO_ROOT_PASSWORD=${MINIO_SECRET_KEY:-minioadmin}
+        - MINIO_ROOT_USER=${MINIO_ACCESS_KEY}
+        - MINIO_ROOT_PASSWORD=${MINIO_SECRET_KEY}
       command: server /data --address ":9000" --console-address ":9001"
       volumes:
         - minio-storage:/data
+      deploy:
+        resources:
+          reservations:
+            cpus: '0.5'
+            memory: 512M
+          limits:
+            cpus: '2'
+            memory: 4G
       healthcheck:
         test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
         interval: 5s
         retries: 5
+      restart: always
+
+    # Iceberg REST catalog: Spark (and any future engine) discovers the same
+    # tables under lakehouse.bronze / lakehouse.silver / lakehouse.gold.
+    iceberg-rest:
+      image: apache/iceberg-rest-fixture:1.8.1
+      container_name: hmd_lakehouse_iceberg_rest
+      ports:
+        - "8181:8181"
+      environment:
+        - CATALOG_WAREHOUSE=${ICEBERG_WAREHOUSE:-s3://hmd-lakehouse/warehouse}
+        - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
+        - CATALOG_S3_ENDPOINT=http://minio:9000
+        - CATALOG_S3_PATH__STYLE__ACCESS=true
+        - CATALOG_S3_ACCESS__KEY__ID=${MINIO_ACCESS_KEY}
+        - CATALOG_S3_SECRET__ACCESS__KEY=${MINIO_SECRET_KEY}
+        - CATALOG_URI=jdbc:sqlite:/tmp/catalog.db
+        - AWS_REGION=us-east-1
+      volumes:
+        - iceberg-catalog-volume:/tmp
+      deploy:
+        resources:
+          reservations:
+            cpus: '0.25'
+            memory: 256M
+          limits:
+            cpus: '1'
+            memory: 1G
+      healthcheck:
+        test: ["CMD", "curl", "-f", "http://localhost:8181/v1/config"]
+        interval: 10s
+        timeout: 5s
+        retries: 10
+      depends_on:
+        minio:
+          condition: service_healthy
       restart: always
 
     airflow-init:
@@ -108,12 +175,12 @@
         - |
           airflow db migrate
           airflow users create \
-            --username admin \
+            --username ${AIRFLOW_ADMIN_USERNAME:-admin} \
             --firstname Admin \
             --lastname User \
             --role Admin \
-            --email admin@example.com \
-            --password admin
+            --email admin@hmd.lakehouse \
+            --password ${AIRFLOW_ADMIN_PASSWORD:-airflow_admin_default_change_me}
       restart: on-failure
 
     airflow-webserver:
@@ -122,6 +189,14 @@
       container_name: hmd_lakehouse_webserver
       ports:
         - "${AIRFLOW_PORT:-8082}:8080"
+      deploy:
+        resources:
+          reservations:
+            cpus: '0.5'
+            memory: 512M
+          limits:
+            cpus: '2'
+            memory: 2G
       healthcheck:
         test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
         interval: 10s
@@ -137,6 +212,14 @@
       <<: *airflow-common
       command: scheduler
       container_name: hmd_lakehouse_scheduler
+      deploy:
+        resources:
+          reservations:
+            cpus: '1'
+            memory: 1G
+          limits:
+            cpus: '2'
+            memory: 2G
       depends_on:
         <<: *airflow-common-depends-on
         airflow-init:
@@ -147,6 +230,14 @@
       <<: *airflow-common
       command: bash -c "rm -f /opt/airflow/airflow-worker.pid && exec airflow celery worker"
       container_name: hmd_lakehouse_worker
+      deploy:
+        resources:
+          reservations:
+            cpus: '1'
+            memory: 2G
+          limits:
+            cpus: '3'
+            memory: 6G
       depends_on:
         <<: *airflow-common-depends-on
         airflow-init:
@@ -156,6 +247,7 @@
   volumes:
     postgres-db-volume:
     minio-storage:
+    iceberg-catalog-volume:
 
   networks:
     default:
