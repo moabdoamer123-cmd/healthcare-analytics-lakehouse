@@ -1,5 +1,8 @@
 import os
+import json
 import requests
+import time
+import uuid
 import psycopg2
 import boto3
 from botocore.exceptions import ClientError, EndpointConnectionError
@@ -26,13 +29,10 @@ default_args = {
 
 def run_pre_run_checks():
     """
-    Requirement Task 1: 'Verify Neon Postgres connectivity, MinIO server
-    health, and bucket availability.'
+    Verify Neon connectivity, MinIO liveness and bucket availability.
 
-    FIX: the original version only checked that the env vars were
-    non-empty strings — that's configuration presence, not connectivity.
-    This actually opens a connection to Neon, hits MinIO's real liveness
-    endpoint, and confirms the target bucket exists.
+    Non-empty environment variables prove configuration, not connectivity, so
+    every dependency is actually contacted here before Spark starts.
     """
     print("🔍 Executing Pre-run Health Checks...")
 
@@ -45,11 +45,13 @@ def run_pre_run_checks():
     minio_access_key = os.getenv("MINIO_ACCESS_KEY")
     minio_secret_key = os.getenv("MINIO_SECRET_KEY")
     bucket_name = os.getenv("MINIO_BUCKET", "hmd-lakehouse")
+    iceberg_rest_uri = os.getenv("ICEBERG_REST_URI", "http://iceberg-rest:8181")
 
     required = {
         "NEON_HOST": neon_host, "NEON_DB": neon_db, "NEON_USER": neon_user,
         "NEON_PASSWORD": neon_password, "MINIO_ENDPOINT": minio_endpoint,
         "MINIO_ACCESS_KEY": minio_access_key, "MINIO_SECRET_KEY": minio_secret_key,
+        "ICEBERG_REST_URI": iceberg_rest_uri,
     }
     missing = [name for name, val in required.items() if not val]
     if missing:
@@ -95,9 +97,48 @@ def run_pre_run_checks():
     except Exception as e:
         raise ConnectionError(f"❌ Failed to verify or create bucket '{bucket_name}': {e}")
 
+    # 4. Iceberg REST catalog.
+    # Bronze, Silver and Gold all read/write through this catalog, so the run
+    # must not start if it is unreachable (every Spark job would fail later).
+    try:
+        resp = requests.get(f"{iceberg_rest_uri}/v1/config", timeout=10)
+        if resp.status_code != 200:
+            raise ConnectionError(f"unexpected status code {resp.status_code}")
+        catalog = os.getenv("ICEBERG_CATALOG", "lakehouse")
+        print(f"✅ Iceberg REST catalog reachable at {iceberg_rest_uri} (catalog: {catalog})")
+    except Exception as e:
+        raise ConnectionError(f"❌ Iceberg REST catalog check failed: {e}")
+
+
+def _require_guid(name, value):
+    """
+    Validate a GUID here so a malformed environment variable is reported by
+    name instead of surfacing later as a provider-side `BadRequest`.
+    """
+    try:
+        uuid.UUID(str(value))
+    except (ValueError, AttributeError, TypeError):
+        raise ValueError(f"{name} is not a valid GUID: {value!r}") from None
+
+
+def _refresh_failure_detail(entry):
+    """Human-readable reason from a refresh-history entry."""
+    raw = entry.get("serviceExceptionJson")
+    if not raw:
+        return "no error details returned by Power BI"
+    try:
+        data = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return str(raw)
+    code = data.get("errorCode")
+    message = data.get("errorDescription") or data.get("message")
+    if code and message:
+        return f"{code}: {message}"
+    return message or code or str(raw)
+
 
 def trigger_power_bi_refresh():
-    """Requirement Task 6: Trigger Power BI Dataset Refresh via REST API."""
+    """Trigger the semantic model refresh and poll until it reaches a final status."""
     print("🚀 Initiating Power BI Semantic Model Refresh...")
 
     tenant_id = os.getenv("POWERBI_TENANT_ID")
@@ -109,6 +150,12 @@ def trigger_power_bi_refresh():
     if not all([tenant_id, client_id, client_secret, dataset_id]):
         print("⚠️ Power BI Credentials not fully configured in .env. Skipping API call for local dry-run.")
         return
+
+    _require_guid("POWERBI_TENANT_ID", tenant_id)
+    _require_guid("POWERBI_CLIENT_ID", client_id)
+    _require_guid("POWERBI_DATASET_ID", dataset_id)
+    if workspace_id:
+        _require_guid("POWERBI_WORKSPACE_ID", workspace_id)
 
     # 1. Fetch OAuth Access Token
     token_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
@@ -131,7 +178,52 @@ def trigger_power_bi_refresh():
     headers = {"Authorization": f"Bearer {access_token}"}
     refresh_res = requests.post(refresh_url, headers=headers, timeout=30)
     refresh_res.raise_for_status()
-    print("✅ Power BI Semantic Model refresh triggered successfully!")
+    print("      ✅ Power BI refresh triggered via API")
+
+    # Step 3: Poll refresh status until completed or failed
+    max_retries = 60  # 5 minutes timeout (30 sec * 60)
+    retry_interval = 5  # seconds
+
+    for attempt in range(1, max_retries + 1):
+        time.sleep(retry_interval)
+        status_response = requests.get(refresh_url, headers=headers, timeout=30)
+        status_response.raise_for_status()
+        payload = status_response.json()
+
+        # The refresh-history endpoint returns {"value": [...]}; a bare list is
+        # accepted too.
+        if isinstance(payload, dict):
+            history = payload.get("value") or []
+        else:
+            history = payload or []
+
+        if not history:
+            print(f"      ⏳ No refresh history yet (attempt {attempt}/{max_retries}, sleeping {retry_interval}s)")
+            continue
+
+        # The API does not guarantee an order, so pick the newest entry by
+        # startTime (ISO-8601 UTC sorts lexicographically) instead of trusting
+        # the array position — the last element may be the oldest refresh.
+        latest = max(history, key=lambda entry: entry.get("startTime") or "")
+        status = latest.get("status", "Unknown")
+
+        if status == "Completed":
+            finish_time = latest.get("finishTime", "unknown")
+            duration = latest.get("frameDurationInMs", 0) / 1000
+            print(f"      ✅ Power BI refresh COMPLETED in {duration:.1f}s ({finish_time})")
+            return True
+        elif status == "Failed":
+            # The reason is nested in serviceExceptionJson as
+            # {errorCode, errorDescription}.
+            raise Exception(
+                f"Power BI refresh FAILED: {_refresh_failure_detail(latest)}"
+            )
+        else:
+            # In-progress statuses: Queued, NotStarted, Running, New
+            print(f"      ⏳ Refresh in {status} (attempt {attempt}/{max_retries}, sleeping {retry_interval}s)")
+
+    # If we exit the loop, we reached max retries without completion
+    raise Exception(f"Power BI refresh timed out after {max_retries} retries ({max_retries * retry_interval}s)")
 
 
 
@@ -176,20 +268,30 @@ with DAG(
         bash_command="python /opt/airflow/scripts/04_reconciliation_checks.py",
     )
 
-    # Task 6: Power BI Refresh Trigger
-    t6_power_bi_refresh = PythonOperator(
+    # Task 6: Iceberg maintenance — compacts small files (rewrite_data_files) and expires old snapshots
+    # (expire_snapshots) for every table in bronze/silver/gold. Runs after a
+    # successful reconciliation and before the BI refresh, so the report never
+    # reads a dataset that is being compacted.
+    t6_iceberg_maintenance = BashOperator(
+        task_id="iceberg_maintenance",
+        bash_command="python /opt/airflow/scripts/07_iceberg_maintenance.py",
+    )
+
+    # Task 7: Power BI Refresh Trigger
+    t7_power_bi_refresh = PythonOperator(
         task_id="power_bi_refresh",
         python_callable=trigger_power_bi_refresh,
     )
 
 
     # Execution Order
-  
+
     (
         t1_pre_run_check
         >> t2_pyspark_extraction
         >> t3_data_quality_rules
         >> t4_gold_transformations
         >> t5_reconciliation_checks
-        >> t6_power_bi_refresh
+        >> t6_iceberg_maintenance
+        >> t7_power_bi_refresh
     )
