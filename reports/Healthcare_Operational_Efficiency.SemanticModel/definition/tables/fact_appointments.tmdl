@@ -26,7 +26,8 @@ table fact_appointments
 		annotation SummarizationSetBy = Automatic
 
 	column date_key
-		dataType: string
+		dataType: dateTime
+		formatString: Long Date
 		lineageTag: 6534350f-8d4d-4b07-bf4d-11e42487caf6
 		summarizeBy: none
 		sourceColumn: date_key
@@ -34,7 +35,7 @@ table fact_appointments
 		annotation SummarizationSetBy = Automatic
 
 	column appointment_timestamp
-		dataType: string
+		dataType: dateTime
 		lineageTag: d3f9db88-6469-4f65-b89a-28e97a3fb531
 		summarizeBy: none
 		sourceColumn: appointment_timestamp
@@ -50,7 +51,7 @@ table fact_appointments
 		annotation SummarizationSetBy = Automatic
 
 	column is_noshow
-		dataType: string
+		dataType: boolean
 		lineageTag: 17324891-18f3-453d-a928-ab21d0d6dfe2
 		summarizeBy: none
 		sourceColumn: is_noshow
@@ -69,11 +70,10 @@ table fact_appointments
 		mode: import
 		source =
 				let
-				    Source = Python.Execute("import pandas as pd#(lf)import psycopg2#(lf)#(lf)# Load Neon credentials from the project .env (kept out of this model file)#(lf)env = {}#(lf)with open(r""F:\Data Engineer\healthcare-analytics-lakehouse\.env"") as f:#(lf)    for line in f:#(lf)        line = line.strip()#(lf)        if line and not line.startswith(""#"") and ""="" in line:#(lf)            k, v = line.split(""="", 1)#(lf)            env[k.strip()] = v.strip().strip('""').strip(""'"")#(lf)#(lf)conn = psycopg2.connect(#(lf)    host=env[""NEON_HOST""], port=env.get(""NEON_PORT"", ""5432""),#(lf)    dbname=env[""NEON_DB""], user=env[""NEON_USER""],#(lf)    password=env[""NEON_PASSWORD""], sslmode=""require"", connect_timeout=15)#(lf)#(lf)# Gold tables live in the Postgres public schema (refreshed by the medallion pipeline)#(lf)dim_patients = pd.read_sql(""SELECT * FROM public.dim_patients"", conn)#(lf)dim_doctors = pd.read_sql(""SELECT * FROM public.dim_doctors"", conn)#(lf)dim_treatments = pd.read_sql(""SELECT * FROM public.dim_treatments"", conn)#(lf)dim_date = pd.read_sql(""SELECT * FROM public.dim_date"", conn)#(lf)fact_appointments = pd.read_sql(""SELECT * FROM public.fact_appointments"", conn)#(lf)fact_billing_treatments = pd.read_sql(""SELECT * FROM public.fact_billing_treatments"", conn)#(lf)#(lf)print(""Fact Billing Treatments Columns:"", fact_billing_treatments.columns.tolist())#(lf)conn.close()"),
-				    fact_appointments1 = Source{[Name="fact_appointments"]}[Value],
-				    #"Changed Type" = Table.TransformColumnTypes(fact_appointments1,{{"appointment_id", type text}, {"patient_id", type text}, {"doctor_id", type text}, {"date_key", type text}, {"appointment_timestamp", type text}, {"appointment_status", type text}, {"is_noshow", type text}, {"reason_for_visit", type text}})
+				    Source = PostgreSQL.Database(pNeonServer, pNeonDatabase),
+				    Data = Value.NativeQuery(Source, "SELECT appointment_id, patient_id, doctor_id, date_key, appointment_timestamp, appointment_status, is_noshow, reason_for_visit FROM public.fact_appointments", null, [EnableFolding=true])
 				in
-				    #"Changed Type"
+				    Data
 
 	annotation PBI_ResultType = Table
 

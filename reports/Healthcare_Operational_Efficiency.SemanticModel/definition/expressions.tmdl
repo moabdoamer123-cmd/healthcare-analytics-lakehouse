@@ -1,0 +1,10 @@
+expression pNeonServer = "ep-tiny-sunset-ah3xbklk-pooler.c-3.us-east-1.aws.neon.tech:5432" meta [IsParameterQuery=true, Type="Text", IsParameterQueryRequired=true]
+	lineageTag: a6b2104b-d85b-42ad-8c81-49b4259a9508
+
+	annotation PBI_ResultType = Text
+
+expression pNeonDatabase = "neondb" meta [IsParameterQuery=true, Type="Text", IsParameterQueryRequired=true]
+	lineageTag: 3105f265-7b40-4c55-887c-6c2df246c346
+
+	annotation PBI_ResultType = Text
+
