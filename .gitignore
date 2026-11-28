@@ -26,3 +26,22 @@ gold_export/
 .DS_Store
 .vscode/
 .idea/
+
+# Local tooling, agent scratch space & transient artefacts
+.claude/
+.cloud-attachments/
+memory/
+today.js
+
+# Test / lint caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.orig
+*.rej
+
+# Review material kept locally (not part of the deliverable)
+Healthcare_Analytics_Lakehouse_-_Code_Review.pdf
+
+# Superseded scripts kept on this machine only
+scripts/archive/

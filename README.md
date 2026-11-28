@@ -29,20 +29,19 @@ An end-to-end, production-grade **Healthcare Operations & Financial Analytics Pl
 Neon PostgreSQL (source)
         │  JDBC extract
         ▼
-   BRONZE  (MinIO, s3a://hmd-lakehouse/bronze/)
-        │  raw, immutable, append-only, partitioned by ingestion date
+   BRONZE   lakehouse.bronze.<table>      (Iceberg, s3://hmd-lakehouse/warehouse)
+        │  raw, append-only history, partitioned by months(_ingested_at)
         ▼
- DATA QUALITY GATEWAY  ──▶  QUARANTINE  (failed records + reason logs)
+ DATA QUALITY GATEWAY  ──▶  lakehouse.silver.quarantine_<table>
         │  cleaned, deduplicated, referentially validated
         ▼
-   SILVER  (Parquet + Iceberg — dual-path)
-        │  ┌─ Parquet: back-compatibility (dual-path to avoid breaking existing scripts)
-        │  └─ Iceberg (s3a://hmd-lakehouse/iceberg/*): ACID transactions, time travel, schema evolution
+   SILVER   lakehouse.silver.<table>      (Iceberg, MERGE INTO on the business key)
         ▼
-   GOLD    (MinIO  ·  Neon Postgres serving layer)
+   GOLD     lakehouse.gold.<table>        (Iceberg star schema)
         │
+        ├──▶ Neon Postgres serving layer (atomic stage-then-swap)
         ▼
-   Power BI  (3-page report — Python connector reads Gold from Neon)
+   Power BI  (3-page report — PostgreSQL connector reads Gold from Neon)
 ```
 
 Every stage is orchestrated by a single Airflow DAG (`hmd_medallion_etl_pipeline`) running on **CeleryExecutor** with a Redis broker, with real health checks, automated reconciliation, and a Power BI refresh trigger as the final step.
@@ -54,11 +53,11 @@ Every stage is orchestrated by a single Airflow DAG (`hmd_medallion_etl_pipeline
 | Source Database | Neon PostgreSQL |
 | Object Storage / Lakehouse | MinIO (S3-compatible) |
 | Processing Engine | PySpark 3.5.0 (S3A connector) |
-| Storage Format | Apache Parquet (Bronze/Silver/Gold) + Apache Iceberg 1.4.0 (Silver) |
-| Catalog | Iceberg Hadoop catalog (`glacier_iceberg` — file-based, warehouse on MinIO) |
+| Storage Format | Apache Iceberg 1.8.1 — every layer (Bronze, Silver, Gold) is Iceberg |
+| Catalog | Iceberg **REST** catalog `lakehouse` (`apache/iceberg-rest-fixture`, namespaces `bronze` / `silver` / `gold`) |
 | Orchestration | Apache Airflow — CeleryExecutor + Redis broker, dedicated Postgres metadata DB |
 | Data Quality & Governance | Custom PySpark DQ Gateway |
-| BI & Reporting | Power BI (Python connector → Neon Postgres) |
+| BI & Reporting | Power BI (native PostgreSQL connector → Neon Postgres, parameterised server/database) |
 | Containerization | Docker Compose |
 
 ## Project Structure
@@ -69,18 +68,26 @@ healthcare-analytics-lakehouse/
 │   └── hmd_medallion_etl_pipeline.py     # Airflow DAG definition
 ├── scripts/
 │   ├── 00_test_connections.py            # Ad-hoc connectivity smoke test
-│   ├── 01_bronze_ingestion.py            # Neon -> MinIO Bronze (append-only, Parquet)
-│   ├── 02_silver_ingestion.py            # DQ Gateway: Bronze -> Silver (Parquet)
-│   ├── 03_gold_transformation.py         # Silver -> Gold star schema (Parquet)
-│   ├── 02_silver_ingestion_iceberg.py    # Silver ingestion with Iceberg support (`glacier_iceberg.*`)
-│   ├── 04_reconciliation_checks.py       # End-to-end row-count & financial reconciliation
-│   ├── 05_iceberg_time_travel_demo.py    # Time Travel & Schema Evolution demo
-│   ├── 06_iceberg_validation.py          # Iceberg integration validation suite
+│   ├── lakehouse_io.py                   # Shared Spark/Iceberg wiring + catalog helpers
+│   ├── 01_bronze_ingestion.py            # Neon -> lakehouse.bronze.* (Iceberg, append-only, incremental)
+│   ├── 02_silver_ingestion.py            # DQ Gateway: bronze -> lakehouse.silver.* (MERGE + prune)
+│   ├── 03_gold_transformation.py         # silver -> lakehouse.gold.* star schema (MERGE)
+│   ├── 04_reconciliation_checks.py       # End-to-end key/money reconciliation over Iceberg
+│   ├── 05_iceberg_time_travel_demo.py    # Time travel & snapshot history demo
+│   ├── 06_iceberg_validation.py          # Iceberg validation suite
+│   ├── 07_iceberg_maintenance.py         # rewrite_data_files + expire_snapshots
+│   ├── apply_neon_migrations.py          # Applies scripts/migrations/*.sql to Neon
+│   ├── bootstrap_neon_raw_source.py      # Creates the raw source schema and seeds it
+│   ├── verify_billing_variance.py        # Forensic check of the zero-variance source data
+│   ├── migrations/                       # raw.* watermark column + trigger
 │   └── diagnose_neon.py                  # Neon connectivity diagnostics
+├── tests/                                # pytest suite (unit + integration markers)
 ├── reports/                              # Power BI Project (.pbip) — semantic model + report
+├── assets/                               # README screenshots
 ├── docker-compose.yaml
 ├── Dockerfile
 ├── requirements.txt
+├── pytest.ini
 ├── .env                                  # Not committed — see Getting Started
 ```
 
@@ -91,166 +98,143 @@ Every table passes through a central **DQ Gateway** (`apply_dq_gateway`) before 
 | Rule | Description |
 |---|---|
 | **Uniqueness** | Primary keys must be non-null and unique. Duplicates from re-ingestion are resolved by keeping the latest `_ingested_at` per key. |
-| **Date Sanity** | `appointment_date` cannot be set in the future. |
-| **Non-negative Financials** | `billed_amount` and `treatment_cost` must be non-negative; `NULL` or negative values are quarantined, while `0` is kept and flagged as `COVERED_BY_INSURANCE` / `FREE_OR_COVERED`. |
+| **Date Sanity** | `appointment_date` may not be in the future **unless** `status = 'Scheduled'` — future booked appointments are valid operational records. A `NULL` date, or a future date on a `Completed` / `Cancelled` / `No-Show` row, is quarantined. |
+| **Non-negative Financials** | `billed_amount` and `treatment_cost` must be non-negative. `NULL` or negative values are quarantined. **Zero is valid and intentionally kept**: a `0` treatment cost is flagged `FREE_OR_COVERED`; a `0` bill is flagged `COVERED_BY_INSURANCE` when the row carries an insurance provider, otherwise `ZERO_AMOUNT_NO_INSURANCE`. Zero-value billing is a supported business case, not a data-quality violation. |
 | **Domain Enums** | `payment_status` must be one of `Paid`, `Pending`, `Failed`, `Refunded`. |
 | **Referential Integrity** | Every foreign key (`patient_id`, `doctor_id`, `treatment_id`, ...) must resolve to a real parent row. |
 
-Every rejected row is routed to `quarantine/failed_records/<table>/` with a full `_dq_failure_reason`, `_quarantined_at`, and `_source_table` audit trail — nothing is silently dropped.
+Every rejected row is appended to `lakehouse.silver.quarantine_<table>` with a full `_dq_failure_reason`, `_quarantined_at`, `_source_table`, `_run_id` and `_detected_at` audit trail — nothing is silently dropped, and earlier runs' rejects are never overwritten.
 
-## Apache Iceberg Integration (Phase 1)
+## Apache Iceberg — one catalog for the whole lakehouse
 
-**Status:** ✅ _Maintenance & Validation_
-**Date:** 2025-06-06
-**Objective:** Add Iceberg ACID transactions & time travel to the Silver layer without breaking existing workflows.
+Bronze, Silver and Gold are all Iceberg tables in one catalog scope — there is no Parquet side path next to the lakehouse.
 
-### What Was Migrated
+```
+lakehouse (REST catalog, http://iceberg-rest:8181)
+├── bronze.<table>              raw extracts, append-only, partitioned by months(_ingested_at)
+├── silver.<table>              cleaned + deduplicated
+├── silver.quarantine_<table>   append-only rejected history
+└── gold.<table>                star schema
+```
 
-| Prio | Table | Status | Path |
-|------|-------|--------|------|
-| 1 | `appointments` | ✅ Migrated to `glacier_iceberg.HMD.appointments` | `s3a://hmd-lakehouse/iceberg/warehouse/HMD/appointments` |
-| 2 | `patients` | ✅ Migrated to `glacier_iceberg.HMD.patients` | `s3a://hmd-lakehouse/iceberg/warehouse/HMD/patients` |
-| 3 | `doctors` | ✅ Migrated to `glacier_iceberg.HMD.doctors` | `s3a://hmd-lakehouse/iceberg/warehouse/HMD/doctors` |
-| 4 | `treatments` | ✅ Migrated to `glacier_iceberg.HMD.treatments` | `s3a://hmd-lakehouse/iceberg/warehouse/HMD/treatments` |
-| 5 | `billing` | ✅ Migrated to `glacier_iceberg.HMD.billing` | `s3a://hmd-lakehouse/iceberg/warehouse/HMD/billing` |
+### Table layout
 
-### Catalog Configuration
+| Layer | Tables | Write pattern |
+|---|---|---|
+| Bronze | `patients`, `doctors`, `appointments`, `treatments`, `billing` | append with lineage columns `_ingested_at`, `_ingestion_run_id`, `_source_table`, `_row_hash`; partitioned by `months(_ingested_at)` |
+| Silver | the same five tables | `MERGE INTO` on the business key, then prune keys that moved to quarantine |
+| Silver quarantine | `quarantine_patients` … `quarantine_billing` | append-only history with `_run_id`, `_detected_at`, `_dq_failure_reason` |
+| Gold | 4 dimensions + 5 facts | `MERGE INTO` on each table's business key |
+
+All Spark wiring (catalog, `S3FileIO`, jars, namespaces, MERGE/prune helpers) lives in one module — `scripts/lakehouse_io.py` — and every script builds its session with `lh.build_spark(...)` instead of duplicating configs.
+
+### Catalog configuration
+
+The catalog is a REST catalog served by `apache/iceberg-rest-fixture`, declared as the `iceberg-rest` service in `docker-compose.yaml` (port `8181`, health endpoint `/v1/config`, catalog metadata persisted in a Docker volume):
 
 ```python
-# Iceberg catalog — Hadoop catalog, no metastore: table metadata lives in the warehouse
-spark = (
-    SparkSession.builder
-    .config("spark.sql.extensions",
-            "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
-    .config("spark.sql.catalog.glacier_iceberg", "org.apache.iceberg.spark.SparkCatalog")
-    .config("spark.sql.catalog.glacier_iceberg.type", "hadoop")
-    .config("spark.sql.catalog.glacier_iceberg.warehouse",
-            "s3a://hmd-lakehouse/iceberg/warehouse")
-    .getOrCreate()
-)
+# scripts/lakehouse_io.py (abridged)
+spark.sql.catalog.lakehouse               = org.apache.iceberg.spark.SparkCatalog
+spark.sql.catalog.lakehouse.type          = rest
+spark.sql.catalog.lakehouse.uri           = http://iceberg-rest:8181
+spark.sql.catalog.lakehouse.warehouse     = s3://hmd-lakehouse/warehouse
+spark.sql.catalog.lakehouse.io-impl       = org.apache.iceberg.aws.s3.S3FileIO
 ```
 
-> Static configs (`spark.sql.extensions`, catalog, S3A) must be set on the **builder** — `spark.conf.set()` after `getOrCreate()` does not apply them, which is why the Iceberg jars are passed with `--packages` at submit time.
+Environment variables: `ICEBERG_CATALOG` (default `lakehouse`), `ICEBERG_REST_URI`, `ICEBERG_WAREHOUSE`.
 
-### Dependencies (Pinned)
+### Dependencies (pinned)
 
 | Package | Version | Used by |
-|---------|---------|---------|
+|---|---|---|
 | `pyspark` | `3.5.0` | Iceberg + Spark runtime |
-| `iceberg-spark-runtime-3.5_2.12` | `1.4.0` | Runtime bridges Iceberg ↔ Spark (Maven coordinate, Maven Central) |
+| `iceberg-spark-runtime-3.5_2.12` | `1.8.1` | Spark extensions + `MERGE INTO` |
+| `iceberg-aws-bundle` | `1.8.1` | `S3FileIO` — the REST catalog reads/writes data files on MinIO |
 
-### Updated Files
+> Static configs (`spark.sql.extensions`, catalog, S3A) must be set on the **builder** — `spark.conf.set()` after `getOrCreate()` does not apply them.
 
-```diff
-+ requirements.txt
-  pyspark==3.5.0
-  + iceberg-spark-runtime-3.5_2.12==1.4.0
+### Iceberg table maintenance
 
-+ Dockerfile
-  FROM apache/airflow:2.10.3-python3.10
--   RUN pip install --no-cache-dir pyspark==3.4.1
-+   RUN pip install --no-cache-dir pyspark==3.5.0 psycopg2-binary
-  
-+   RUN mkdir -p /opt/airflow/iceberg-jars && \
-+       cd /opt/airflow/iceberg-jars && \
-+       wget https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/1.4.0/iceberg-spark-runtime-3.5_2.12-1.4.0.jar && \
-+       wget https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-core/1.4.0/iceberg-core-1.4.0.jar
-
-+ scripts/02_silver_ingestion_iceberg.py   # NEW: Iceberg migration script
-+ scripts/05_iceberg_time_travel_demo.py    # NEW: Time Travel demo
-+ scripts/06_iceberg_validation.py          # NEW: Integration validation
-```
-
-### Running Iceberg Scripts
+`scripts/07_iceberg_maintenance.py` runs as the `iceberg_maintenance` task in the DAG, after reconciliation and before the BI refresh:
 
 ```bash
-# 1. Build the image (also downloads the Iceberg jars into /opt/airflow/iceberg-jars)
-docker-compose build
-
-# 2. Start Airflow
-docker-compose up -d
-
-# 3. Run Iceberg Silver ingestion (after Bronze has been loaded)
-docker-compose exec airflow-scheduler spark-submit \
-  --packages org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.4.0,org.apache.hadoop:hadoop-aws:3.3.4 \
-  /opt/airflow/scripts/02_silver_ingestion_iceberg.py
-
-# 4. Validate integration
-docker-compose exec airflow-scheduler spark-submit \
-  --packages org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.4.0,org.apache.hadoop:hadoop-aws:3.3.4 \
-  /opt/airflow/scripts/06_iceberg_validation.py
-
-# 5. Demo Time Travel
-docker-compose exec airflow-scheduler spark-submit \
-  --packages org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.4.0,org.apache.hadoop:hadoop-aws:3.3.4 \
-  /opt/airflow/scripts/05_iceberg_time_travel_demo.py
+python /opt/airflow/scripts/07_iceberg_maintenance.py                    # every namespace
+python /opt/airflow/scripts/07_iceberg_maintenance.py --namespace bronze
+python /opt/airflow/scripts/07_iceberg_maintenance.py --table gold.fact_billing
 ```
 
-> `--packages` is required: the Iceberg extensions and the S3A connector are not on the Spark classpath by default.
-> In PowerShell the line-continuation character is a backtick (`` ` ``), not `\`.
-> On the first run Ivy downloads the jars (a few hundred MB for `aws-java-sdk-bundle`), so allow it some time.
+- `rewrite_data_files` — compacts the small files that incremental appends and MERGEs leave behind (fewer, larger files → faster scans);
+- `expire_snapshots` — drops snapshots older than `--older-than-days` (default 7) while keeping the last `--retain-last` (default 5), so table metadata and orphaned data files do not grow without bound.
 
-### Iceberg Capabilities Demonstrated
+Other flags: `--target-file-size-bytes` (compaction target, default 128 MiB), `--skip-rewrite`, `--skip-expire`.
 
-| Capability | How to Use |
-|------------|-----------|
-| **Time Travel** | Query an earlier snapshot: `spark.sql("SELECT * FROM glacier_iceberg.HMD.appointments VERSION AS OF 1234567890")` or `TIMESTAMP AS OF '2025-06-06 10:00:00'` |
-| **Schema Evolution** | Add columns without breaking reads: `ALTER TABLE glacier_iceberg.HMD.appointments ADD COLUMN revenue_type STRING;` |
-| **Snapshot History** | Inspect commits and files: `SELECT * FROM glacier_iceberg.HMD.appointments.snapshots` / `.files` |
+### Time travel
 
-### Validation Results
+| Capability | How to use |
+|---|---|
+| Snapshot time travel | `SELECT * FROM lakehouse.silver.appointments VERSION AS OF <snapshot_id>` |
+| Timestamp time travel | `SELECT * FROM lakehouse.gold.fact_billing TIMESTAMP AS OF '2026-01-01 00:00:00'` |
+| Snapshot history | `SELECT * FROM lakehouse.silver.appointments.snapshots` / `.history` |
+| Schema evolution | `ALTER TABLE lakehouse.silver.appointments ADD COLUMN ...` |
 
-Executed with `scripts/06_iceberg_validation.py` after the Iceberg Silver run — **5/5 tests passed**:
-
-| Test | Status | Evidence (measured) |
-|------|--------|---------------------|
-| Row Count Reconciliation (Bronze ↔ Iceberg + Quarantine) | ✅ PASS | `patients` 1,150 = 50 + 1,100 · `doctors` 240 = 10 + 230 · `appointments` 4,800 = 200 + 4,600 · `treatments` 5,000 = 200 + 4,800 · `billing` 5,000 = 200 + 4,800 |
-| Schema Preservation | ✅ PASS | All Bronze columns preserved; Silver adds only `age` (patients) and `appointment_timestamp`, `is_noshow` (appointments) |
-| Data Quality | ✅ PASS | 0 duplicate `appointment_id` values in the Iceberg table |
-| Storage Verification | ✅ PASS | All five `glacier_iceberg.HMD.*` tables present |
-| Table Metadata | ✅ PASS | `.files` and `.snapshots` readable for all five tables |
-
-Per-table snapshot metadata after the run: `patients` 50 records, `doctors` 10, `appointments` 200, `treatments` 200, `billing` 200 — one data file each.
-
-### Limitations & Known Issues
-
-1. **Dual-layer in Silver (Parquet + Iceberg):** Current design keeps both formats to maintain back-compatibility. Migration to Iceberg-only requires explicit consumer updates (Phase 2).
-
-2. **Hadoop catalog (no metastore):** table metadata is discovered from the warehouse path on MinIO, so it survives container restarts — but there is no shared catalog service. Concurrent writers from different engines are not coordinated; for multi-engine access (Trino, Athena) migrate to a Hive Metastore, JDBC, REST or AWS Glue catalog (Phase 2).
-
-3. **Iceberg JARs downloaded via wget:** Not reproducible from Dockerfile cache alone without network. Documented as "build on first pull."
-
-4. **Spark version pinned:** Iceberg 1.4.0 3.5_2.12  runtime coordinate. Fallback available (3.3_2.12:1.3.1) if 3.5 unavailable.
-
-### Next Steps (Phase 2)
-
-- **Pivot consumer scripts:** Update `03_gold_transformation_iceberg.py` to read from `glacier_iceberg.*` instead of Parquet
-- **Performance benchmarking:** Run row-by-row incremental queries vs. full scans; measure I/O/CPU savings
-- **Incremental MERGE INTO:** Add upsert capability for tables with known update patterns
-- **Shared catalog:** Switch from the Hadoop catalog to Hive Metastore / JDBC / REST or AWS Glue for multi-engine access
-
+`scripts/05_iceberg_time_travel_demo.py` walks through schema, snapshot history, data files and a previous snapshot; `scripts/06_iceberg_validation.py` re-checks row accounting, schema/lineage, data quality, the nine Gold tables, Iceberg metadata and that the maintenance procedures are callable.
 
 ## Gold Layer — Star Schema
 
-| Dimension | Fact |
-|---|---|
-| `dim_patients` (age, age_group, insurance...) | `fact_appointments` (status, is_noshow, reason_for_visit) |
-| `dim_doctors` (specialization, hospital_branch, experience_level) | `fact_billing_treatments` (billed_amount, treatment_cost, **revenue_variance**) |
-| `dim_treatments` | |
-| `dim_date` | |
+**Table grain & responsibilities** — descriptive attributes live in dimensions, numeric events live in facts:
 
-`revenue_variance = billed_amount - treatment_cost` is calculated directly in the Gold layer and independently re-verified in the reconciliation script.
+| Table | Type | Grain |
+|---|---|---|
+| `dim_patients` | dimension | one row per patient (`age`, `age_group`, `insurance_provider`...) |
+| `dim_doctors` | dimension | one row per doctor (`specialization`, `hospital_branch`, `experience_level`) |
+| `dim_treatments` | dimension | one row per treatment — descriptive only (**no `cost`**; treatment money lives in the facts) |
+| `dim_date` | dimension | one row per calendar day |
+| `fact_appointments` | fact | one row per appointment (`appointment_status`, `is_noshow`, `reason_for_visit`) |
+| `fact_treatments` | fact | one row per treatment event (`treatment_cost`, `treatment_cost_status`, event date) |
+| `fact_billing` | fact | one row per bill (`billed_amount`, `payment_method`, `payment_status`, `is_paid`) |
+| `fact_billing_treatments` | fact | one row per bill — `treatment_cost` is allocated across that treatment's bills, so `SUM()` never double counts a multi-bill treatment |
+| `fact_treatment_financials` | fact | one row per treatment with billing pre-aggregated (`total_billed_amount`, `treatment_cost`, `revenue_variance`) |
+
+`revenue_variance = billed_amount - treatment_cost` is calculated directly in the Gold layer and independently re-verified in the reconciliation script. In `fact_billing_treatments` the treatment cost is the per-bill allocated share (`cost / number_of_bills_for_that_treatment`), so a treatment billed twice contributes its cost once, not twice. `fact_treatment_financials` is the corrected-grain financial fact: billing is pre-aggregated to `treatment_id` **before** the join, so revenue, cost and variance aggregations are exact by construction.
+
+### Gold layer as Iceberg tables
+
+Gold is written to Iceberg (`lakehouse.gold.<table>`) with `MERGE INTO` on each table's business key instead of a full overwrite:
+
+- Gold reads `lakehouse.silver.*` directly — there is **no Parquet mirror** anymore, so only one version of the truth exists;
+- the first run creates the table; later runs upsert only new/changed keys;
+- a schema change (for example a column removed from a dimension) triggers a single full reload, then `MERGE INTO` resumes;
+- the Neon serving tables are published by loading `<table>__staging` first and then running `DROP` + `RENAME` in a single transaction, so Power BI never reads a half-written table.
+
+```sql
+-- time travel / snapshot inspection on the Gold layer
+SELECT * FROM lakehouse.gold.fact_treatment_financials VERSION AS OF <snapshot_id>;
+SELECT * FROM lakehouse.gold.fact_treatment_financials.snapshots;
+```
+
+### Incremental extraction (Bronze and Silver)
+
+The source tables carry `updated_at timestamptz` (added by `scripts/migrations/001_raw_incremental_watermark.sql`, applied with `python scripts/apply_neon_migrations.py`), so Bronze no longer re-reads the whole source on every run:
+
+- the newest source timestamp per table is stored in `lakehouse.bronze._watermarks` (append-only history, newest row wins);
+- the next run asks Neon only for `WHERE updated_at > watermark - BRONZE_LOOKBACK_SECONDS` (default 300 s, so a row committed while the read is in flight is not skipped);
+- the watermark recorded is the maximum `updated_at` actually received, and only after the Iceberg append succeeded — a failed write never moves it forward;
+- a table without `updated_at`, an inspection failure, or an empty watermark history falls back to a full extract instead of failing the run;
+- Silver processes only the keys touched by the current Bronze `_ingestion_run_id` (`latest_bronze(..., run_id=...)`) and prunes stale keys only inside that batch, so an unchanged run appends nothing and rewrites nothing.
+
+Note on the overlap band: rows whose `updated_at` falls inside the last `BRONZE_INCREMENTAL_LOOKBACK_SECONDS` before the watermark are read again on purpose (they may have committed during the previous read). The current sample source was backfilled with a single identical `updated_at`, so that band is the whole table; setting `BRONZE_INCREMENTAL_LOOKBACK_SECONDS=0` reduces the next run to `no new rows`, at the cost of that long-transaction protection.
 
 ## Orchestration
 
 The Airflow DAG runs six sequential tasks (executed by Celery workers via Redis), each gating the next on success:
 
-1. **`pre_run_check`** — live connectivity check against Neon, MinIO health endpoint, and target bucket
-2. **`pyspark_extraction`** — Bronze ingestion
-3. **`data_quality_rules`** — Silver DQ Gateway
-4. **`gold_transformations`** — star schema build
-5. **`reconciliation_checks`** — end-to-end row-count & financial reconciliation (fails the run on any mismatch)
-6. **`power_bi_refresh`** — triggers a Power BI Service dataset refresh via the REST API
+1. **`pre_run_check`** — live connectivity check against Neon, MinIO health endpoint, target bucket, and the Iceberg REST catalog (`/v1/config`)
+2. **`pyspark_extraction`** — Bronze ingestion (`lakehouse.bronze.*`)
+3. **`data_quality_rules`** — Silver DQ Gateway (`lakehouse.silver.*`)
+4. **`gold_transformations`** — star schema build (`lakehouse.gold.*` + atomic Neon publish)
+5. **`reconciliation_checks`** — end-to-end key-level & financial reconciliation (fails the run on any mismatch)
+6. **`iceberg_maintenance`** — `rewrite_data_files` + `expire_snapshots` across bronze/silver/gold
+7. **`power_bi_refresh`** — triggers a Power BI Service dataset refresh via the REST API
 
 A failure at any stage blocks every task downstream — a broken pipeline never silently reports success.
 
@@ -273,7 +257,7 @@ Three interactive pages, built on the Gold star schema — branded header with a
 
 Create a `.env` file in the repo root (it is git-ignored) with your own credentials — never commit real secrets. No `.env.example` is shipped, so build the file from the variable list below.
 
-Required variables: `NEON_HOST/PORT/DB/USER/PASSWORD`, `MINIO_ENDPOINT/ACCESS_KEY/SECRET_KEY`, `POSTGRES_USER/PASSWORD/DB` (Airflow metadata), `AIRFLOW_FERNET_KEY` (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`), and optionally `POWERBI_TENANT_ID/CLIENT_ID/CLIENT_SECRET/DATASET_ID` for the automated refresh step plus `SMTP_*` for Airflow email alerts.
+Required variables: `NEON_HOST/PORT/DB/USER/PASSWORD`, `MINIO_ENDPOINT/ACCESS_KEY/SECRET_KEY`, `ICEBERG_CATALOG` / `ICEBERG_REST_URI` / `ICEBERG_WAREHOUSE` (defaulted in `docker-compose.yaml` to `lakehouse` / `http://iceberg-rest:8181` / `s3://hmd-lakehouse/warehouse`), `POSTGRES_USER/PASSWORD/DB` (Airflow metadata), `AIRFLOW_FERNET_KEY` (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`), and optionally `POWERBI_TENANT_ID/CLIENT_ID/CLIENT_SECRET/DATASET_ID` for the automated refresh step plus `SMTP_*` for Airflow email alerts.
 
 **2. Launch the stack**
 
@@ -288,14 +272,21 @@ Open the Airflow UI at `http://localhost:8082` (default login `admin` / `admin`)
 
 **4. Connect Power BI**
 
-The semantic model's Python connector reads the Gold star schema directly from Neon Postgres (`public` schema) using the credentials in `.env` — no hard-coded local paths. See `reports/` for the ready-to-open Power BI Project (`Healthcare_Operational_Efficiency.pbip`).
+`reports/Healthcare_Operational_Efficiency.pbip` uses Power BI's **native PostgreSQL connector** to read the Gold star schema from Neon Postgres (`public` schema). Server and database are model parameters — `pNeonServer` and `pNeonDatabase`, defined in `model.tmdl` — so a Neon endpoint change is a parameter edit rather than a rewrite of nine partition queries. There is no `Python.Execute` step and no local file path: the Power BI *Service* does not support either on refresh.
+
+Publishing the corrected model is manual, because a semantic model cannot be deployed from this repo (the workspace has no Fabric capacity for the Fabric APIs, and neither `pbi-tools` nor `dotnet` is installed):
+
+1. open the `.pbip` in Power BI Desktop and **Publish** it to the workspace in `POWERBI_WORKSPACE_ID`, overwriting the existing dataset;
+2. in *Workspace → dataset → Settings → Data source credentials*, sign in to the `pNeonServer` PostgreSQL source with the Neon user and password.
+
+Until step 2 is done the refresh API answers *"Unable to refresh the model because it references an unsupported data source"* — which is exactly what the `power_bi_refresh` task reports.
 
 ## Reconciliation & Data Integrity
 
 `04_reconciliation_checks.py` runs as the final gate before any BI refresh, and independently re-verifies (not just trusts) the entire pipeline:
 
-- **Bronze → Silver**: raw Bronze row count/financial sum must exactly equal `Silver + Quarantine`
-- **Silver → Gold**: row counts and financial sums must match exactly (zero tolerance — this join is lossless by construction)
+- **Bronze → Silver**: key-level accounting — every business key in the latest Bronze snapshot must be in Silver, or quarantined; row counts and money must balance against that key set
+- **Silver → Gold**: row counts, key parity and financial sums must match exactly (zero tolerance — this join is lossless by construction)
 - **Formula sanity**: `SUM(revenue_variance)` is independently recomputed as `SUM(billed_amount) - SUM(treatment_cost)` and compared against the stored value
 
 Any mismatch fails the Airflow task immediately, rather than allowing a silently incomplete dataset to reach the dashboard.
@@ -313,4 +304,4 @@ Any mismatch fails the Airflow task immediately, rather than allowing a silently
     2. Generate synthetic realistic data where `billing` has variance: `billing = cost * uniform(0.7, 0.95) + random(-50, +100)`.
     3. Add a disclaimer in Power BI: "This dataset is used for pipeline demonstration only; gross margin = $0.00 is not realistic for production."
 - **"Capacity Utilization"** is reported as actual doctor workload (appointments, completions, cancellations, no-shows) rather than a percentage against a fixed capacity, since the source data has no explicit daily-capacity target per doctor.
-- **Power BI connectivity**: Power BI Desktop has no native connector for MinIO or generic S3-compatible storage. The Gold layer is therefore written twice — to MinIO (satisfying the lakehouse architecture requirement) and back to Neon Postgres, which is the serving layer Power BI reads through the Python connector. No local file export is produced, so there is no duplicate copy to keep in sync.
+- **Power BI connectivity**: Power BI Desktop has no native connector for MinIO or generic S3-compatible storage. The Gold layer is therefore written twice — to MinIO (satisfying the lakehouse architecture requirement) and back to Neon Postgres, which is the serving layer Power BI reads through its native PostgreSQL connector. No local file export is produced, so there is no duplicate copy to keep in sync.
