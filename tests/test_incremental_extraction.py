@@ -1,0 +1,323 @@
+"""Incremental extraction (Issue 4) and incremental Silver (Issue 17).
+
+These tests exercise the production helpers directly:
+
+* ``lakehouse_io.source_query`` builds the watermark predicate;
+* ``lakehouse_io.watermark_boundary`` implements the first-run fallback and the
+  overlap window;
+* ``lakehouse_io.read_watermark`` / ``record_watermark`` keep an append-only,
+  newest-wins watermark history;
+* ``lakehouse_io.latest_bronze(..., run_id=...)`` restricts Silver to the keys
+  of the current Bronze batch and falls back to the full snapshot;
+* ``lakehouse_io.stale_keys`` / ``prune_to_keys`` only delete keys that were
+  reprocessed and are no longer valid;
+* ``02_silver_ingestion.reconcile_counts`` accounts by key set instead of row
+  arithmetic, which is the only valid check once Silver is incremental.
+"""
+
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+from pyspark.sql import functions as F
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+BRONZE_SCHEMA = (
+    "patient_id int, first_name string, _ingestion_run_id string, "
+    "_ingested_at timestamp, _row_hash long"
+)
+
+
+def bronze_frame(spark, rows):
+    return spark.createDataFrame(rows, BRONZE_SCHEMA)
+
+
+class TestSourceQuery:
+    def test_full_extract_has_no_watermark_predicate(self, lakehouse_io):
+        query = lakehouse_io.source_query("patients")
+        assert "WHERE" not in query
+        assert "_source_updated_at" not in query
+
+    def test_incremental_extract_filters_and_projects_the_watermark(self, lakehouse_io):
+        query = lakehouse_io.source_query(
+            "patients", since=datetime(2026, 1, 2, 3, 4, 5), include_watermark=True
+        )
+        assert "WHERE \"updated_at\" > TIMESTAMP '2026-01-02 03:04:05.000000'" in query
+        assert '"updated_at" AS "_source_updated_at"' in query
+        assert '"raw"."patients"' in query
+
+    def test_watermark_is_not_part_of_the_projection_by_default(self, lakehouse_io):
+        query = lakehouse_io.source_query("billing", since="2026-02-01T00:00:00")
+        assert "WHERE \"updated_at\" > TIMESTAMP '2026-02-01 00:00:00.000000'" in query
+        assert "_source_updated_at" not in query
+
+
+class TestWatermarkBoundary:
+    def test_first_run_returns_none_so_the_caller_reads_everything(self, lakehouse_io):
+        assert lakehouse_io.watermark_boundary(None) is None
+
+    def test_lookback_starts_the_window_before_the_recorded_watermark(self, lakehouse_io):
+        boundary = lakehouse_io.watermark_boundary(
+            datetime(2026, 5, 10, 12, 0, 0), lookback_seconds=300
+        )
+        assert boundary == datetime(2026, 5, 10, 11, 55, 0)
+
+    def test_zero_lookback_is_a_strict_boundary(self, lakehouse_io):
+        marker = datetime(2026, 5, 10, 12, 0, 0)
+        assert lakehouse_io.watermark_boundary(marker, lookback_seconds=0) == marker
+
+    def test_iso_string_is_accepted(self, lakehouse_io):
+        boundary = lakehouse_io.watermark_boundary("2026-05-10T12:00:00", lookback_seconds=60)
+        assert boundary == datetime(2026, 5, 10, 11, 59, 0)
+
+
+WATERMARK_SCHEMA = (
+    "table_name string, watermark timestamp, run_id string, recorded_at timestamp"
+)
+
+
+class TestWatermarkStore:
+    """Read side of the append-only watermark history.
+
+    A Spark temp view is used because the local Windows Hadoop install cannot
+    create a filesystem-backed table; ``tableExists`` and the ordering SQL under
+    test are still the production code.
+    """
+
+    @pytest.fixture
+    def store(self, spark, lakehouse_io, monkeypatch):
+        view = "watermarks_probe"
+        monkeypatch.setattr(lakehouse_io, "qualified", lambda namespace, name: view)
+        spark.createDataFrame([], WATERMARK_SCHEMA).createOrReplaceTempView(view)
+
+        def seed(rows):
+            spark.createDataFrame(rows, WATERMARK_SCHEMA).createOrReplaceTempView(view)
+
+        yield lakehouse_io, seed
+        spark.catalog.dropTempView(view)
+
+    def test_read_returns_none_when_nothing_recorded(self, store, spark):
+        lakehouse_io, _ = store
+
+        assert lakehouse_io.read_watermark(spark, "patients") is None
+
+    def test_newest_recorded_watermark_wins(self, store, spark):
+        lakehouse_io, seed = store
+        seed(
+            [
+                ("patients", datetime(2026, 1, 1), "run-1", datetime(2026, 1, 1, 0, 5)),
+                ("patients", datetime(2026, 1, 2), "run-2", datetime(2026, 1, 2, 0, 5)),
+            ]
+        )
+
+        assert lakehouse_io.read_watermark(spark, "patients") == datetime(2026, 1, 2)
+
+    def test_history_is_per_table(self, store, spark):
+        lakehouse_io, seed = store
+        seed([("patients", datetime(2026, 1, 1), "run-1", datetime(2026, 1, 1, 0, 5))])
+
+        assert lakehouse_io.read_watermark(spark, "billing") is None
+
+
+class TestWatermarkWrite:
+    """Write side: `record_watermark` must append, never overwrite."""
+
+    class RecordingSpark:
+        def __init__(self):
+            self.statements = []
+
+        def sql(self, statement):
+            self.statements.append(statement)
+
+    def test_none_watermark_is_not_stored(self, lakehouse_io, monkeypatch):
+        monkeypatch.setattr(lakehouse_io, "ensure_watermark_table", lambda *a, **k: None)
+        recorder = self.RecordingSpark()
+
+        lakehouse_io.record_watermark(recorder, "patients", None, "run-1")
+
+        assert recorder.statements == []
+
+    def test_watermark_is_appended_to_the_shared_table(self, lakehouse_io, monkeypatch):
+        monkeypatch.setattr(lakehouse_io, "ensure_watermark_table", lambda *a, **k: None)
+        recorder = self.RecordingSpark()
+
+        lakehouse_io.record_watermark(
+            recorder, "patients", datetime(2026, 1, 2, 3, 4, 5), "run-1"
+        )
+
+        statement = recorder.statements[0]
+        assert statement.startswith("INSERT INTO")
+        assert lakehouse_io.WATERMARKS_TABLE in statement
+        assert "'patients'" in statement
+        assert "TIMESTAMP '2026-01-02 03:04:05.000000'" in statement
+        assert "current_timestamp()" in statement
+        assert "OVERWRITE" not in statement
+
+    def test_quotes_in_names_are_escaped(self, lakehouse_io, monkeypatch):
+        monkeypatch.setattr(lakehouse_io, "ensure_watermark_table", lambda *a, **k: None)
+        recorder = self.RecordingSpark()
+
+        lakehouse_io.record_watermark(
+            recorder, "pat'ients", datetime(2026, 1, 2), "run-'1"
+        )
+
+        assert "'pat''ients'" in recorder.statements[0]
+        assert "'run-''1'" in recorder.statements[0]
+
+
+class TestRunScopedBronze:
+    @pytest.fixture
+    def latest(self, spark, lakehouse_io, catalog, monkeypatch):
+        monkeypatch.setattr(lakehouse_io, "qualified", catalog.qualified)
+
+        def load(df, run_id=None):
+            catalog.register(lakehouse_io.BRONZE, "patients", df)
+            return lakehouse_io.latest_bronze(spark, "patients", "patient_id", run_id=run_id)
+
+        return load
+
+    def test_only_keys_from_the_batch_are_returned(self, latest, spark):
+        df = bronze_frame(
+            spark,
+            [
+                (1, "Old", "run-001", datetime(2026, 1, 1), 10),
+                (1, "New", "run-002", datetime(2026, 1, 2), 10),
+                (2, "Untouched", "run-001", datetime(2026, 1, 1), 20),
+            ],
+        )
+
+        rows = latest(df, run_id="run-002").collect()
+
+        assert [r["patient_id"] for r in rows] == [1]
+        assert rows[0]["first_name"] == "New"
+
+    def test_unknown_run_falls_back_to_the_full_snapshot(self, latest, spark):
+        df = bronze_frame(
+            spark,
+            [
+                (1, "Old", "run-001", datetime(2026, 1, 1), 10),
+                (1, "New", "run-002", datetime(2026, 1, 2), 10),
+                (2, "Other", "run-001", datetime(2026, 1, 1), 20),
+            ],
+        )
+
+        rows = {r["patient_id"]: r["first_name"] for r in latest(df, run_id="run-999").collect()}
+
+        assert rows == {1: "New", 2: "Other"}
+
+    def test_full_snapshot_when_no_run_id_is_given(self, latest, spark):
+        df = bronze_frame(
+            spark,
+            [
+                (1, "Old", "run-001", datetime(2026, 1, 1), 10),
+                (1, "New", "run-002", datetime(2026, 1, 2), 10),
+            ],
+        )
+
+        assert latest(df, run_id=None).count() == 1
+
+
+class TestScopedPruning:
+    def test_stale_keys_are_affected_minus_still_valid(self, spark, lakehouse_io):
+        affected = spark.createDataFrame([(1,), (2,), (3,)], ["patient_id"])
+        valid = spark.createDataFrame([(1,), (3,)], ["patient_id"])
+
+        stale = {r[0] for r in lakehouse_io.stale_keys(affected, valid, "patient_id").collect()}
+
+        assert stale == {2}
+
+    def test_nothing_is_stale_when_every_affected_key_is_valid(self, spark, lakehouse_io):
+        affected = spark.createDataFrame([(1,), (2,)], ["patient_id"])
+
+        assert lakehouse_io.stale_keys(affected, affected, "patient_id").count() == 0
+
+    def test_null_keys_never_prune(self, spark, lakehouse_io):
+        affected = spark.createDataFrame([(None,), (1,)], ["patient_id"])
+        valid = spark.createDataFrame([(1,)], ["patient_id"])
+
+        assert lakehouse_io.stale_keys(affected, valid, "patient_id").count() == 0
+
+
+class TestBronzeModeSelection:
+    def test_table_without_watermark_falls_back_to_full(self, bronze):
+        label, since = bronze.extract_mode("patients", set(), datetime(2026, 1, 1))
+        assert label.startswith("full")
+        assert since is None
+
+    def test_first_run_is_full_and_initialises_the_watermark(self, bronze):
+        label, since = bronze.extract_mode("patients", {"patients"}, None)
+        assert label.startswith("full")
+        assert since is None
+
+    def test_later_runs_are_incremental(self, bronze, lakehouse_io):
+        marker = datetime(2026, 3, 4, 5, 6, 7)
+        label, since = bronze.extract_mode("patients", {"patients"}, marker)
+
+        assert label.startswith("incremental")
+        assert since == marker - timedelta(seconds=lakehouse_io.BRONZE_LOOKBACK_SECONDS)
+
+
+class TestKeyBasedSilverReconciliation:
+    def _prepare(self, spark, silver, catalog, monkeypatch, bronze_rows, silver_rows, quarantine_rows):
+        catalog.register(silver.lh.SILVER, "patients", spark.createDataFrame(silver_rows, "patient_id int"))
+        catalog.register(
+            silver.lh.SILVER,
+            "quarantine_patients",
+            spark.createDataFrame(quarantine_rows, "patient_id int, _run_id string"),
+        )
+        catalog.register_latest_bronze(
+            "patients", spark.createDataFrame(bronze_rows, "patient_id int")
+        )
+        catalog.install(monkeypatch, silver)
+        return silver.reconcile_counts(spark, "patients", "patient_id")
+
+    def test_rows_moved_to_quarantine_are_accounted_for(
+        self, spark, silver, catalog, monkeypatch
+    ):
+        balanced = self._prepare(
+            spark, silver, catalog, monkeypatch,
+            bronze_rows=[(1,), (2,), (3,)],
+            silver_rows=[(1,), (2,)],
+            quarantine_rows=[(3, "an-earlier-run")],
+        )
+
+        assert balanced is True
+
+    def test_unaccounted_bronze_key_fails_the_check(
+        self, spark, silver, catalog, monkeypatch
+    ):
+        balanced = self._prepare(
+            spark, silver, catalog, monkeypatch,
+            bronze_rows=[(1,), (2,), (4,)],
+            silver_rows=[(1,), (2,)],
+            quarantine_rows=[],
+        )
+
+        assert balanced is False
+
+    def test_silver_key_without_bronze_source_fails_the_check(
+        self, spark, silver, catalog, monkeypatch
+    ):
+        balanced = self._prepare(
+            spark, silver, catalog, monkeypatch,
+            bronze_rows=[(1,)],
+            silver_rows=[(1,), (9,)],
+            quarantine_rows=[],
+        )
+
+        assert balanced is False
+
+
+class TestMigration:
+    def test_migration_adds_the_column_and_trigger_for_every_raw_table(self):
+        sql = (PROJECT_ROOT / "scripts" / "migrations" / "001_raw_incremental_watermark.sql").read_text(
+            encoding="utf-8"
+        )
+
+        for table in ("patients", "doctors", "appointments", "treatments", "billing"):
+            assert f"'{table}'" in sql
+        assert "ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now()" in sql
+        assert "CREATE OR REPLACE FUNCTION raw.set_updated_at()" in sql
+        assert "BEFORE UPDATE ON raw.%I" in sql
+        assert "NEW.updated_at := now();" in sql
