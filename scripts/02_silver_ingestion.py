@@ -1,96 +1,68 @@
+"""
+Silver layer: lakehouse.bronze.* -> lakehouse.silver.* (Apache Iceberg).
+
+Everything happens inside the same `lakehouse` REST catalog as Bronze and Gold.
+
+Key behaviours:
+  * deterministic dedup: newest ingestion batch wins, `_row_hash` breaks ties
+    inside a batch, so the same input always yields the same row;
+  * NULL-safe data-quality rules;
+  * quarantine is append-only history with a run id and detection timestamp;
+  * age is computed at the event date, not at processing time;
+  * future appointments are rejected only when their status is not SCHEDULED;
+  * Silver is written with MERGE INTO (idempotent re-runs) and pruned to the
+    current valid key set, so a record that becomes invalid stops appearing as
+    valid data.
+"""
+
 import os
-from pyspark.sql import SparkSession
+import uuid
+
 from pyspark.sql import functions as F
-from pyspark.sql.window import Window
 from pyspark.sql.types import DecimalType, IntegerType
+from pyspark.sql.window import Window
 
-
-# 1. Spark Session Configuration
-
-MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://localhost:9000")
-MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "admin")
-MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "password123")
-
-spark = (
-    SparkSession.builder.appName("HMD_Silver_Ingestion")
-    .config(
-        "spark.jars.packages",
-        "org.apache.hadoop:hadoop-aws:3.3.4,"
-        "com.amazonaws:aws-java-sdk-bundle:1.12.262",
-    )
-    .config("spark.hadoop.fs.s3a.endpoint", MINIO_ENDPOINT)
-    .config("spark.hadoop.fs.s3a.access.key", MINIO_ACCESS_KEY)
-    .config("spark.hadoop.fs.s3a.secret.key", MINIO_SECRET_KEY)
-    .config("spark.hadoop.fs.s3a.path.style.access", "true")
-    .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
-    .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
-    .config("spark.hadoop.fs.s3a.fast.upload.buffer", "bytebuffer")
-    .config("spark.driver.extraJavaOptions", "-XX:MaxDirectMemorySize=4g")
-    .config("spark.executor.extraJavaOptions", "-XX:MaxDirectMemorySize=4g")
-    .config("spark.hadoop.fs.s3a.multipart.size", "33554432")  # 32MB
-    .config("spark.hadoop.fs.s3a.fast.upload.active.blocks", "4")
-    .config("spark.sql.shuffle.partitions", "4")
-    .config("spark.hadoop.parquet.block.size", "33554432")
-    .config("spark.local.dir", "./tmp")
-    .getOrCreate()
-)
-
-spark.sparkContext.setLogLevel("WARN")
-print("✅ Spark Session Initialized for Silver Layer Ingestion.")
-
-BRONZE_BASE_PATH = "s3a://hmd-lakehouse/bronze"
-SILVER_BASE_PATH = "s3a://hmd-lakehouse/silver"
-
-QUARANTINE_BASE_PATH = "s3a://hmd-lakehouse/quarantine/failed_records"
-
+import lakehouse_io as lh
 
 RECONCILIATION_RESULTS = []
+RUN_ID = os.getenv("AIRFLOW_CTX_DAG_RUN_ID") or f"manual-{uuid.uuid4().hex[:8]}"
 
 
-def reconcile_counts(table_name, bronze_count, silver_count, quarantine_count):
+# ---------------------------------------------------------------------------
+# Bronze history -> latest snapshot per key
+# ---------------------------------------------------------------------------
+def latest_bronze(spark, table_name, pk_col):
+    """One row per key, restricted to the keys in this Bronze batch.
 
-    accounted_for = silver_count + quarantine_count
-    is_balanced = accounted_for == bronze_count
-    status = "✅ MATCH" if is_balanced else "❌ MISMATCH"
+    Falls back to the full Bronze snapshot when this run appended nothing (for
+    example Bronze was executed outside the Airflow run).
+    """
+    return lh.latest_bronze(spark, table_name, pk_col, run_id=RUN_ID)
 
-    print(
-        f"   🔍 Reconciliation [{table_name}]: bronze={bronze_count} -> "
-        f"silver={silver_count} + quarantine={quarantine_count} = {accounted_for}  {status}"
-    )
-    if not is_balanced:
-        missing = bronze_count - accounted_for
-        print(f"      ⚠️  {missing} row(s) unaccounted for in '{table_name}' — investigate immediately!")
 
-    RECONCILIATION_RESULTS.append(
-        {
-            "table": table_name,
-            "bronze_count": bronze_count,
-            "silver_count": silver_count,
-            "quarantine_count": quarantine_count,
-            "balanced": is_balanced,
-        }
-    )
-    return is_balanced
-
-# 2. Reusable Data-Quality Gateway
-
+# ---------------------------------------------------------------------------
+# Data-quality gateway
+# ---------------------------------------------------------------------------
 def apply_dq_gateway(df, table_name, pk_col, rules):
-
     null_pk_cond = F.col(pk_col).isNull()
 
-    w = Window.partitionBy(pk_col).orderBy(F.col("_ingested_at").desc())
-    df = df.withColumn("_rn", F.row_number().over(w))
+    window = Window.partitionBy(pk_col).orderBy(
+        F.col("_ingested_at").desc(),
+        F.col("_row_hash").desc(),
+    )
+    df = df.withColumn("_rn", F.row_number().over(window))
     dup_cond = (F.col("_rn") > 1) & F.col(pk_col).isNotNull()
 
-    all_rules = [("null_primary_key", null_pk_cond),
-                 ("duplicate_primary_key", dup_cond)] + rules
+    all_rules = [
+        ("null_primary_key", null_pk_cond),
+        ("duplicate_primary_key", dup_cond),
+    ] + rules
 
     reason_cols = []
     for reason, cond in all_rules:
         rc = f"_fail_{reason}"
         df = df.withColumn(rc, F.when(cond, F.lit(reason)))
         reason_cols.append(rc)
-
 
     df = df.withColumn(
         "_dq_failures",
@@ -112,10 +84,9 @@ def apply_dq_gateway(df, table_name, pk_col, rules):
 
 def check_referential_integrity(df, fk_col, parent_valid_df, parent_key_col, table_name, reason_label):
     """
-    Anti-join style FK check. Rows whose fk_col has no match among the
-    parent's already-validated keys are pulled out and quarantined with a
-    clear reason, instead of silently vanishing inside an inner join like
-    the original script did.
+    Anti-join style FK check. Rows whose FK has no match among the parent's
+    already-validated keys are quarantined with a clear reason instead of
+    silently vanishing inside an inner join.
     """
     parent_keys = parent_valid_df.select(F.col(parent_key_col).alias("_parent_key")).distinct()
     joined = df.join(parent_keys, df[fk_col] == F.col("_parent_key"), "left")
@@ -131,50 +102,134 @@ def check_referential_integrity(df, fk_col, parent_valid_df, parent_key_col, tab
     return valid, invalid
 
 
-def write_quarantine(quarantine_dfs, table_name):
+def write_quarantine(spark, quarantine_dfs, table_name):
     """
-    Union every quarantine source for this table and persist it.
-
-    FIX: this now ALWAYS overwrites, even when there's nothing to
-    quarantine this run. The previous version used append mode and simply
-    skipped writing when a table had zero failures — so if an earlier
-    (buggy) run had quarantined records and a later run fixed the issue,
-    the old rejected rows just sat there forever, since nothing ever
-    cleared them. Because Silver reprocesses the FULL Bronze history from
-    scratch every run (not incrementally), quarantine should reflect only
-    the CURRENT run's findings — the permanent historical record already
-    lives in Bronze itself, which is append-only, so nothing is actually
-    lost by not accumulating quarantine indefinitely.
+    Append quarantine records with full operational metadata. History from
+    earlier runs is preserved instead of being overwritten.
     """
     combined = None
     for qdf in quarantine_dfs:
         if qdf is None:
             continue
-        combined = qdf if combined is None else combined.unionByName(qdf, allowMissingColumns=True)
+        stamped = (
+            qdf.withColumn("_run_id", F.lit(RUN_ID))
+            .withColumn("_detected_at", F.current_timestamp())
+        )
+        combined = stamped if combined is None else combined.unionByName(stamped, allowMissingColumns=True)
 
     if combined is None:
-        print(f"   ⚠️  No quarantine DataFrame provided for {table_name} — nothing written.")
         return 0
 
     combined = combined.cache()
     q_count = combined.count()
-    target_path = f"{QUARANTINE_BASE_PATH}/{table_name}"
-    combined.coalesce(4).write.mode("overwrite").parquet(target_path)
+    target = lh.qualified(lh.SILVER, f"quarantine_{table_name}")
+    lh.append_table(spark, combined, lh.SILVER, f"quarantine_{table_name}")
 
     if q_count > 0:
-        print(f"   🚧 {q_count} record(s) quarantined -> {target_path}")
+        print(f"   🚧 {q_count} record(s) quarantined -> {target}")
     else:
-        print(f"   ✅ No records quarantined for {table_name} (cleared any stale quarantine data from earlier runs).")
+        print(f"   ✅ No records quarantined for {table_name} in this run")
+
+    combined.unpersist()
     return q_count
 
 
-# 3. Cleaning & Validation Pipeline Functions
+def reconcile_counts(spark, table_name, pk_col):
+    """
+    Key-level accounting between the full Bronze snapshot, Silver and the
+    append-only quarantine.
 
-def process_patients():
+    Row arithmetic alone is no longer valid now that Silver only reprocesses the
+    affected keys: a previously valid row can move to quarantine, leaving Silver
+    smaller than the historic count. Every Bronze key must be either in Silver
+    or quarantined *ever*, and Silver may not hold a key Bronze never produced.
+    """
+    bronze = lh.latest_bronze(spark, table_name, pk_col)
+    bronze_count = bronze.count()
+    silver_df = spark.table(lh.qualified(lh.SILVER, table_name))
+    silver_count = silver_df.count()
+
+    bronze_keys = (
+        bronze.select(F.col(pk_col).alias("_key"))
+        .where(F.col(pk_col).isNotNull())
+        .distinct()
+    )
+    silver_keys = (
+        silver_df.select(F.col(pk_col).alias("_key"))
+        .where(F.col(pk_col).isNotNull())
+        .distinct()
+    )
+
+    missing_keys = bronze_keys.subtract(silver_keys)
+    orphan_keys = silver_keys.subtract(bronze_keys)
+    missing_from_silver = missing_keys.count()
+    silver_keys_not_in_bronze = orphan_keys.count()
+
+    quarantine_table = f"quarantine_{table_name}"
+    if lh.table_exists(spark, lh.SILVER, quarantine_table):
+        quarantine_df = spark.table(lh.qualified(lh.SILVER, quarantine_table))
+        quarantine_keys = (
+            quarantine_df.select(F.col(pk_col).alias("_key"))
+            .where(F.col(pk_col).isNotNull())
+            .distinct()
+        )
+        quarantine_count = quarantine_df.filter(F.col("_run_id") == RUN_ID).count()
+        unaccounted = missing_keys.subtract(quarantine_keys).count()
+    else:
+        quarantine_count = 0
+        unaccounted = missing_from_silver
+
+    is_balanced = unaccounted == 0 and silver_keys_not_in_bronze == 0
+    status = "✅ MATCH" if is_balanced else "❌ MISMATCH"
+
+    print(
+        f"   🔍 Reconciliation [{table_name}]: bronze_latest={bronze_count} -> "
+        f"silver={silver_count} | missing_from_silver={missing_from_silver} "
+        f"quarantine(run)={quarantine_count} unaccounted={unaccounted} "
+        f"silver_keys_not_in_bronze={silver_keys_not_in_bronze}  {status}"
+    )
+    if not is_balanced:
+        print("      ⚠️  some Bronze keys are neither valid in Silver nor quarantined — investigate immediately!")
+
+    RECONCILIATION_RESULTS.append(
+        {
+            "table": table_name,
+            "bronze_count": bronze_count,
+            "silver_count": silver_count,
+            "missing_from_silver": missing_from_silver,
+            "quarantine_count": quarantine_count,
+            "unaccounted": unaccounted,
+            "silver_keys_not_in_bronze": silver_keys_not_in_bronze,
+            "balanced": is_balanced,
+        }
+    )
+    return is_balanced
+
+
+def publish_silver(spark, valid_df, table_name, pk_col, affected_df):
+    valid_df = valid_df.cache()
+    action = lh.upsert_table(spark, valid_df, lh.SILVER, table_name, pk_col)
+    # Only keys reprocessed in this batch may be pruned, otherwise an
+    # incremental run would delete every key it did not touch.
+    pruned = lh.prune_to_keys(
+        spark, lh.SILVER, table_name, pk_col, valid_df, affected_keys_df=affected_df
+    )
+    valid_count = valid_df.count()
+    valid_df.unpersist()
+    print(
+        f"✅ {table_name}: {valid_count} valid rows -> {lh.qualified(lh.SILVER, table_name)} "
+        f"({action}, pruned {pruned} stale row(s))"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Per-table cleaning
+# ---------------------------------------------------------------------------
+def process_patients(spark):
     print("\n🔄 Processing Silver: Patients...")
-    df = spark.read.parquet(f"{BRONZE_BASE_PATH}/patients")
-    bronze_count = df.count()
-    print(f"   📊 Bronze row count: {bronze_count}")
+    df = latest_bronze(spark, "patients", "patient_id")
+    affected_count = df.count()
+    print(f"   📊 Bronze keys in this batch: {affected_count}")
 
     df_clean = (
         df.withColumn("patient_id", F.trim(F.col("patient_id")))
@@ -186,7 +241,11 @@ def process_patients():
         .withColumn("email", F.trim(F.col("email")))
         .withColumn(
             "age",
-            F.floor(F.datediff(F.current_date(), F.col("date_of_birth")) / 365.25).cast(IntegerType()),
+            # Event date, not processing date — backfills cannot
+            # rewrite the historical age of a patient.
+            F.floor(
+                F.datediff(F.col("registration_date"), F.col("date_of_birth")) / 365.25
+            ).cast(IntegerType()),
         )
     )
 
@@ -195,24 +254,22 @@ def process_patients():
          F.col("date_of_birth").isNull() | (F.col("date_of_birth") > F.current_date())),
         ("age_out_of_range",
          F.col("age").isNull() | (F.col("age") < 0) | (F.col("age") > 120)),
-        ("invalid_gender", ~F.col("gender").isin("M", "F")),
+        ("invalid_gender",
+         F.col("gender").isNull() | (~F.col("gender").isin("M", "F"))),
     ]
+
     valid_df, dq_quarantine = apply_dq_gateway(df_clean, "patients", "patient_id", rules)
-
-    valid_df = valid_df.cache()
-    quarantine_count = write_quarantine([dq_quarantine], "patients")
-    valid_df.write.mode("overwrite").parquet(f"{SILVER_BASE_PATH}/patients")
-    valid_count = valid_df.count()
-    print(f"✅ Patients: {valid_count} valid rows written to Silver.")
-    reconcile_counts("patients", bronze_count, valid_count, quarantine_count)
-    return valid_df
+    write_quarantine(spark, [dq_quarantine], "patients")
+    publish_silver(spark, valid_df, "patients", "patient_id", df)
+    reconcile_counts(spark, "patients", "patient_id")
+    return spark.table(lh.qualified(lh.SILVER, "patients")).cache()
 
 
-def process_doctors():
+def process_doctors(spark):
     print("\n🔄 Processing Silver: Doctors...")
-    df = spark.read.parquet(f"{BRONZE_BASE_PATH}/doctors")
-    bronze_count = df.count()
-    print(f"   📊 Bronze row count: {bronze_count}")
+    df = latest_bronze(spark, "doctors", "doctor_id")
+    affected_count = df.count()
+    print(f"   📊 Bronze keys in this batch: {affected_count}")
 
     df_clean = (
         df.withColumn("doctor_id", F.trim(F.col("doctor_id")))
@@ -227,22 +284,19 @@ def process_doctors():
         ("invalid_years_experience",
          F.col("years_experience").isNull() | (F.col("years_experience") < 0)),
     ]
+
     valid_df, dq_quarantine = apply_dq_gateway(df_clean, "doctors", "doctor_id", rules)
-
-    valid_df = valid_df.cache()
-    quarantine_count = write_quarantine([dq_quarantine], "doctors")
-    valid_df.write.mode("overwrite").parquet(f"{SILVER_BASE_PATH}/doctors")
-    valid_count = valid_df.count()
-    print(f"✅ Doctors: {valid_count} valid rows written to Silver.")
-    reconcile_counts("doctors", bronze_count, valid_count, quarantine_count)
-    return valid_df
+    write_quarantine(spark, [dq_quarantine], "doctors")
+    publish_silver(spark, valid_df, "doctors", "doctor_id", df)
+    reconcile_counts(spark, "doctors", "doctor_id")
+    return spark.table(lh.qualified(lh.SILVER, "doctors")).cache()
 
 
-def process_appointments(valid_patients_df, valid_doctors_df):
+def process_appointments(spark, valid_patients_df, valid_doctors_df):
     print("\n🔄 Processing Silver: Appointments...")
-    df = spark.read.parquet(f"{BRONZE_BASE_PATH}/appointments")
-    bronze_count = df.count()
-    print(f"   📊 Bronze row count: {bronze_count}")
+    df = latest_bronze(spark, "appointments", "appointment_id")
+    affected_count = df.count()
+    print(f"   📊 Bronze keys in this batch: {affected_count}")
 
     padded_time = F.regexp_replace(F.trim(F.col("appointment_time")), r"^(\d):", r"0$1:")
 
@@ -267,20 +321,25 @@ def process_appointments(valid_patients_df, valid_doctors_df):
                 F.concat_ws(" ", F.col("appointment_date"), padded_time), "yyyy-MM-dd HH:mm:ss"
             ),
         )
-        
         .withColumn("is_noshow", F.col("status") == "No-Show")
     )
 
     rules = [
+        # NULL-safe enum validation.
         ("invalid_status_enum",
-         ~F.col("status").isin("Scheduled", "Completed", "Cancelled", "No-Show")),
-    
-        ("future_appointment_date",
-         F.col("appointment_date").isNull() | (F.col("appointment_date") > F.current_date())),
+         F.col("status").isNull()
+         | (~F.col("status").isin("Scheduled", "Completed", "Cancelled", "No-Show"))),
+
+        # Future SCHEDULED appointments are valid business records.
+        ("invalid_appointment_date",
+         F.col("appointment_date").isNull()
+         | (F.col("appointment_date").isNotNull()
+            & (F.col("appointment_date") > F.current_date())
+            & (F.col("status") != "Scheduled"))),
     ]
+
     valid_df, dq_quarantine = apply_dq_gateway(df_clean, "appointments", "appointment_id", rules)
 
-    # Referential integrity: every appointment must point at a real patient/doctor.
     valid_df, fk_patient_q = check_referential_integrity(
         valid_df, "patient_id", valid_patients_df, "patient_id", "appointments", "orphaned_patient_id"
     )
@@ -288,20 +347,17 @@ def process_appointments(valid_patients_df, valid_doctors_df):
         valid_df, "doctor_id", valid_doctors_df, "doctor_id", "appointments", "orphaned_doctor_id"
     )
 
-    valid_df = valid_df.cache()
-    quarantine_count = write_quarantine([dq_quarantine, fk_patient_q, fk_doctor_q], "appointments")
-    valid_df.write.mode("overwrite").parquet(f"{SILVER_BASE_PATH}/appointments")
-    valid_count = valid_df.count()
-    print(f"✅ Appointments: {valid_count} valid rows written to Silver.")
-    reconcile_counts("appointments", bronze_count, valid_count, quarantine_count)
-    return valid_df
+    write_quarantine(spark, [dq_quarantine, fk_patient_q, fk_doctor_q], "appointments")
+    publish_silver(spark, valid_df, "appointments", "appointment_id", df)
+    reconcile_counts(spark, "appointments", "appointment_id")
+    return spark.table(lh.qualified(lh.SILVER, "appointments")).cache()
 
 
-def process_treatments(valid_appointments_df):
+def process_treatments(spark, valid_appointments_df):
     print("\n🔄 Processing Silver: Treatments...")
-    df = spark.read.parquet(f"{BRONZE_BASE_PATH}/treatments")
-    bronze_count = df.count()
-    print(f"   📊 Bronze row count: {bronze_count}")
+    df = latest_bronze(spark, "treatments", "treatment_id")
+    affected_count = df.count()
+    print(f"   📊 Bronze keys in this batch: {affected_count}")
 
     df_clean = (
         df.withColumn("treatment_id", F.trim(F.col("treatment_id")))
@@ -309,20 +365,19 @@ def process_treatments(valid_appointments_df):
         .withColumn("treatment_type", F.initcap(F.trim(F.col("treatment_type"))))
         .withColumn("cost", F.regexp_replace(F.col("cost"), '"', "").cast(DecimalType(10, 2)))
         .withColumn("treatment_date", F.to_timestamp(F.col("treatment_date")))
-        # Highlight values that are zero vs standard positive costs
         .withColumn(
             "treatment_cost_status",
             F.when(F.col("cost") == 0, F.lit("FREE_OR_COVERED"))
             .when(F.col("cost") > 0, F.lit("STANDARD_COST"))
-            .otherwise(F.lit("UNKNOWN"))
+            .otherwise(F.lit("UNKNOWN")),
         )
     )
 
-    # Only quarantine STRICTLY negative (< 0) or Null costs
     rules = [
         ("invalid_negative_or_null_cost",
          F.col("cost").isNull() | (F.col("cost") < 0)),
     ]
+
     valid_df, dq_quarantine = apply_dq_gateway(df_clean, "treatments", "treatment_id", rules)
 
     valid_df, fk_appt_q = check_referential_integrity(
@@ -330,26 +385,25 @@ def process_treatments(valid_appointments_df):
         "treatments", "orphaned_appointment_id"
     )
 
-    valid_df = valid_df.cache()
-    quarantine_count = write_quarantine([dq_quarantine, fk_appt_q], "treatments")
-    valid_df.write.mode("overwrite").parquet(f"{SILVER_BASE_PATH}/treatments")
-    valid_count = valid_df.count()
-    print(f"✅ Treatments: {valid_count} valid rows written to Silver.")
-    reconcile_counts("treatments", bronze_count, valid_count, quarantine_count)
-    return valid_df
+    write_quarantine(spark, [dq_quarantine, fk_appt_q], "treatments")
+    publish_silver(spark, valid_df, "treatments", "treatment_id", df)
+    reconcile_counts(spark, "treatments", "treatment_id")
+    return spark.table(lh.qualified(lh.SILVER, "treatments")).cache()
 
 
-def process_billing(valid_patients_df, valid_treatments_df):
+def process_billing(spark, valid_patients_df, valid_treatments_df):
     print("\n🔄 Processing Silver: Billing...")
-    df = spark.read.parquet(f"{BRONZE_BASE_PATH}/billing")
-    bronze_count = df.count()
-    print(f"   📊 Bronze row count: {bronze_count}")
+    df = latest_bronze(spark, "billing", "bill_id")
+    affected_count = df.count()
+    print(f"   📊 Bronze keys in this batch: {affected_count}")
 
-    # Checking insurance presence if column exists, else standard check
     has_insurance_col = "insurance_provider" in df.columns
 
     if has_insurance_col:
-        insurance_cond = F.col("insurance_provider").isNotNull() & (F.trim(F.col("insurance_provider")) != "")
+        insurance_cond = (
+            F.col("insurance_provider").isNotNull()
+            & (F.trim(F.col("insurance_provider")) != "")
+        )
     else:
         insurance_cond = F.lit(False)
 
@@ -361,23 +415,24 @@ def process_billing(valid_patients_df, valid_treatments_df):
         .withColumn("payment_method", F.initcap(F.trim(F.col("payment_method"))))
         .withColumn("payment_status", F.initcap(F.trim(F.col("payment_status"))))
         .withColumn("bill_date", F.to_timestamp(F.col("bill_date")))
-        # Highlight zero amounts based on Insurance context
         .withColumn(
             "billing_status",
             F.when((F.col("amount") == 0) & insurance_cond, F.lit("COVERED_BY_INSURANCE"))
             .when((F.col("amount") == 0) & ~insurance_cond, F.lit("ZERO_AMOUNT_NO_INSURANCE"))
             .when(F.col("amount") > 0, F.lit("STANDARD_BILL"))
-            .otherwise(F.lit("UNKNOWN"))
+            .otherwise(F.lit("UNKNOWN")),
         )
     )
 
-    # Only quarantine STRICTLY negative (< 0) or Null amounts
     rules = [
         ("invalid_negative_or_null_amount",
          F.col("amount").isNull() | (F.col("amount") < 0)),
+        # NULL-safe enum validation.
         ("invalid_payment_status_enum",
-         ~F.col("payment_status").isin("Paid", "Pending", "Failed", "Refunded")),
+         F.col("payment_status").isNull()
+         | (~F.col("payment_status").isin("Paid", "Pending", "Failed", "Refunded"))),
     ]
+
     valid_df, dq_quarantine = apply_dq_gateway(df_clean, "billing", "bill_id", rules)
 
     valid_df, fk_patient_q = check_referential_integrity(
@@ -387,49 +442,57 @@ def process_billing(valid_patients_df, valid_treatments_df):
         valid_df, "treatment_id", valid_treatments_df, "treatment_id", "billing", "orphaned_treatment_id"
     )
 
-    valid_df = valid_df.cache()
-    quarantine_count = write_quarantine([dq_quarantine, fk_patient_q, fk_treatment_q], "billing")
-    valid_df.write.mode("overwrite").parquet(f"{SILVER_BASE_PATH}/billing")
-    valid_count = valid_df.count()
-    print(f"✅ Billing: {valid_count} valid rows written to Silver.")
-    reconcile_counts("billing", bronze_count, valid_count, quarantine_count)
-    return valid_df
+    write_quarantine(spark, [dq_quarantine, fk_patient_q, fk_treatment_q], "billing")
+    publish_silver(spark, valid_df, "billing", "bill_id", df)
+    reconcile_counts(spark, "billing", "bill_id")
 
 
-# 4. Execution Pipeline
+def main():
+    spark = lh.build_spark("HMD_Silver_Ingestion")
+    lh.ensure_namespaces(spark)
+
+    print("\n" + "=" * 60)
+    print("SILVER LAYER INGESTION — Iceberg")
+    print("=" * 60)
+    print(f"   Source: {lh.CATALOG}.{lh.BRONZE}.*")
+    print(f"   Target: {lh.CATALOG}.{lh.SILVER}.*")
+    print(f"   Run id: {RUN_ID}")
+    print("=" * 60)
+
+    patients_silver = process_patients(spark)
+    doctors_silver = process_doctors(spark)
+    appointments_silver = process_appointments(spark, patients_silver, doctors_silver)
+    treatments_silver = process_treatments(spark, appointments_silver)
+    process_billing(spark, patients_silver, treatments_silver)
+
+    print("\n" + "=" * 60)
+    print("RECONCILIATION SUMMARY (Bronze latest -> Silver + Quarantine)")
+    print("=" * 60)
+    all_balanced = True
+    for result in RECONCILIATION_RESULTS:
+        icon = "✅" if result["balanced"] else "❌"
+        print(
+            f"{icon} {result['table']:<15} bronze={result['bronze_count']:<6} "
+            f"silver={result['silver_count']:<6} missing={result['missing_from_silver']:<4} "
+            f"quarantine(run)={result['quarantine_count']:<4} unaccounted={result['unaccounted']}"
+        )
+        all_balanced = all_balanced and result["balanced"]
+
+    if not all_balanced:
+        raise ValueError(
+            "Row-count reconciliation failed for one or more tables — "
+            "possible silent data loss. See the mismatch details above."
+        )
+
+    print("\n" + "=" * 60)
+    print("🎉 SILVER LAYER PIPELINE COMPLETED SUCCESSFULLY!")
+    print("=" * 60)
+    spark.stop()
+
 
 if __name__ == "__main__":
     try:
-        patients_silver = process_patients()
-        doctors_silver = process_doctors()
-        appointments_silver = process_appointments(patients_silver, doctors_silver)
-        treatments_silver = process_treatments(appointments_silver)
-        billing_silver = process_billing(patients_silver, treatments_silver)
-
-        print("\n" + "=" * 50)
-        print("RECONCILIATION SUMMARY (Requirement 4, Task 5)")
-        print("=" * 50)
-        all_balanced = True
-        for r in RECONCILIATION_RESULTS:
-            icon = "✅" if r["balanced"] else "❌"
-            print(
-                f"{icon} {r['table']:<15} bronze={r['bronze_count']:<6} "
-                f"silver={r['silver_count']:<6} quarantine={r['quarantine_count']}"
-            )
-            all_balanced = all_balanced and r["balanced"]
-
-        if not all_balanced:
-            raise ValueError(
-                "Row-count reconciliation failed for one or more tables — "
-                "possible silent data loss. See the mismatch details above."
-            )
-
-        print("\n" + "=" * 50)
-        print("🎉 SILVER LAYER PIPELINE COMPLETED SUCCESSFULLY!")
-        print("=" * 50)
+        main()
     except Exception as e:
-
         print(f"\n❌ Pipeline failed with error: {e}")
         raise
-    finally:
-        spark.stop()

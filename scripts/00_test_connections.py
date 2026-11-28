@@ -2,17 +2,17 @@ import os
 from pyspark.sql import SparkSession
 
 # 1. Configuration Credentials
-MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://localhost:9000")
-MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "admin")
-MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "password123")
+MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT")
+MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY")
+MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY")
 
 NEON_HOST = os.getenv(
     "NEON_HOST", "ep-tiny-sunset-ah3xbklk-pooler.c-3.us-east-1.aws.neon.tech"
 )
-NEON_PORT = os.getenv("NEON_PORT", "5432")
-NEON_DB = os.getenv("NEON_DB", "neondb")
-NEON_USER = os.getenv("NEON_USER", "neondb_owner")
-NEON_PASSWORD = os.getenv("NEON_PASSWORD", "npg_nf0Bpoz8SKtF")
+NEON_PORT = os.getenv("NEON_PORT")
+NEON_DB = os.getenv("NEON_DB")
+NEON_USER = os.getenv("NEON_USER")
+NEON_PASSWORD = os.getenv("NEON_PASSWORD")
 
 SCHEMA_NAME = "HMD"
 

@@ -1,105 +1,94 @@
 #!/usr/bin/env python3
 """
-Verify Billing Variance: Does billed_amount always equal treatment_cost?
-Panoras Na show real data proves assumptions in README are WRONG or CORRECT.
+Verify Billing Variance: does billed_amount always equal treatment_cost?
+
+Reads the unified Iceberg lakehouse (lakehouse.silver.* with a Bronze
+fallback) so the diagnostic inspects exactly the data the pipeline wrote.
 """
 
-import os
-from pyspark.sql import SparkSession
+import sys
+
+import lakehouse_io as lh
 from pyspark.sql import functions as F
 
-MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://localhost:9000")
-MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "admin")
-MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "password123")
 
-spark = SparkSession.builder \
-    .appName("Verify_Billing_Variance") \
-    .config("spark.hadoop.fs.s3a.endpoint", MINIO_ENDPOINT) \
-    .config("spark.hadoop.fs.s3a.access.key", MINIO_ACCESS_KEY) \
-    .config("spark.hadoop.fs.s3a.secret.key", MINIO_SECRET_KEY) \
-    .config("spark.hadoop.fs.s3a.path.style.access", "true") \
-    .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem") \
-    .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false") \
-    .config("spark.hadoop.fs.s3a.fast.upload", "true") \
-    .config("spark.sql.shuffle.partitions", "4") \
-    .getOrCreate()
+def main():
+    spark = lh.build_spark("Verify_Billing_Variance")
+    lh.ensure_namespaces(spark)
 
-spark.sparkContext.setLogLevel("ERROR")
+    print("\nVERIFYING BILLING VARIANCE IN ACTUAL DATA")
+    print("=" * 80 + "\n")
 
-BRONZE_BASE_PATH = "s3a://hmd-lakehouse/bronze"
-SILVER_BASE_PATH = "s3a://hmd-lakehouse/silver"
+    if lh.table_exists(spark, lh.SILVER, "billing"):
+        df_billing = spark.table(lh.qualified(lh.SILVER, "billing"))
+        df_treatments = spark.table(lh.qualified(lh.SILVER, "treatments"))
+        source = "Silver layer (validated data)"
+    elif lh.table_exists(spark, lh.BRONZE, "billing"):
+        df_billing = lh.latest_bronze(spark, "billing", lh.PRIMARY_KEYS["billing"])
+        df_treatments = lh.latest_bronze(spark, "treatments", lh.PRIMARY_KEYS["treatments"])
+        source = "Bronze layer (source data)"
+    else:
+        raise RuntimeError(
+            "Neither lakehouse.silver.billing nor lakehouse.bronze.billing exists - "
+            "run the ingestion scripts first."
+        )
 
-print("\n🔍 VERIFYING BILLING VARIANCE IN ACTUAL DATA")
-print("=" * 80 + "\n")
+    print(f"Source: {source}")
+    print(f"   billing records:    {df_billing.count():,}")
+    print(f"   treatments records: {df_treatments.count():,}\n")
 
-try:
-    print(f"Reading from {BRONZE_BASE_PATH}...")
-    df_billing = spark.read.parquet(f"{BRONZE_BASE_PATH}/billing")
-    df_treatments = spark.read.parquet(f"{BRONZE_BASE_PATH}/treatments")
-    source = "Bronze Layer (Source Data)"
-except Exception as e:
-    print(f"Bronze not accessible: {e}")
-    print("Falling back to Silver...")
-    df_billing = spark.read.parquet(f"{SILVER_BASE_PATH}/billing")
-    df_treatments = spark.read.parquet(f"{SILVER_BASE_PATH}/treatments")
-    source = "Silver Layer (Fallback)"
+    df_joined = df_billing.alias("bil").join(
+        df_treatments.alias("trt"),
+        F.col("bil.treatment_id") == F.col("trt.treatment_id"),
+        "inner",
+    )
 
-print(f"   Bronze billing records: {df_billing.count():,}")
-print(f"   Bronze treatments records: {df_treatments.count():,}\n")
+    pairs = df_joined.count()
+    if pairs == 0:
+        print("No matching billing/treatment pairs found.")
+        spark.stop()
+        return 1
 
-# Inner join to match billing-treatment pairs
-df_joined = df_billing.alias("bil").join(
-    df_treatments.alias("trt"),
-    df_billing["treatment_id"] == df_treatments["treatment_id"],
-    "inner"
-)
+    print(f"   matching pairs:     {pairs:,}\n")
 
-if df_joined.count() == 0:
-    print("❌ No matching pairs found!")
-    sys.exit(1)
+    analysis = df_joined.select(
+        F.col("bil.amount").alias("billed"),
+        F.col("trt.cost").alias("cost"),
+        (F.col("bil.amount") - F.col("trt.cost")).alias("variance"),
+    )
 
-print(f"   Matching pairs: {df_joined.count():,}\n")
+    zero_count = analysis.filter(F.col("variance") == 0).count()
+    zero_pct = (zero_count / pairs) * 100
 
-analysis = df_joined.select(
-    F.col("bil.amount").alias("billed"),
-    F.col("trt.cost").alias("cost"),
-    (F.col("bil.amount") - F.col("trt.cost")).alias("variance")
-)
+    print("=" * 80)
+    print(f"VARIANCE DISTRIBUTION ({source})")
+    print("=" * 80)
+    print(f"Zero variance:     {zero_count:,} ({zero_pct:.2f}%)")
+    print(f"Positive variance: {analysis.filter(F.col('variance') > 0).count():,}")
+    print(f"Negative variance: {analysis.filter(F.col('variance') < 0).count():,}\n")
 
-zero_count = analysis.filter(F.col("variance") == 0).count()
-total_count = analysis.count()
-zero_pct = (zero_count / total_count) * 100
+    print("=" * 80)
+    print("SAMPLE: zero-variance records")
+    print("=" * 80)
+    df_joined.filter((F.col("bil.amount") - F.col("trt.cost")) == 0).limit(3).show(truncate=False)
 
-print("=" * 80)
-print(f"📊 VARIANCE DISTRIBUTION (FROM {source})")
-print("=" * 80)
-print(f"✅ Zero variance:       {zero_count:,} ({zero_pct:.2f}%)")
-print(f"➕ Positive variance:   {analysis.filter(F.col('variance') > 0).count():,}")
-print(f"➖ Negative variance:   {analysis.filter(F.col('variance') < 0).count():,}\n")
+    print("\n" + "=" * 80)
+    print("VERDICT")
+    print("=" * 80 + "\n")
 
-# Show samples
-print("=" * 80)
-print("🔍 SAMPLE: Zero-Variance Records")
-print("=" * 80)
-df_joined.filter(
-    (F.col("bil.amount") - F.col("trt.cost")) == 0
-).limit(3).show(truncate=False)
+    if zero_pct > 95:
+        print("CRITICAL: >95% zero variance")
+        print(f"   This is in {source} BEFORE any Gold transformation.")
+        print("\nConclusion: this is not a transformation bug - the source data itself has")
+        print("billing == cost (fixed demo prices, or an upstream ETL that already")
+        print("consolidates/subsidises before loading Neon).")
+    else:
+        print(f"OK: only {zero_pct:.2f}% zero variance - real business variance exists.")
 
-print("\n" + "=" * 80)
-print("🎯 VERDICT")
-print("=" * 80 + "\n")
+    print("\n" + "=" * 80 + "\n")
+    spark.stop()
+    return 0
 
-if zero_pct > 95:
-    print("❌ CRITICAL: >95% ZERO VARIANCE")
-    print(f"   This is in {source} BEFORE any Gold transformation!")
-    print("\nConclusion: This is NOT a transformation bug.")
-    print("The source data itself has billing == cost. Something in the data generation:")
-    print("  - Might be demo/sample data with fixed prices")
-    print("  - ETL feeding Neon might already be consolidating/subsidizing")
-    print("  - Or the raw JSON/CSV source had bug where cost was hard-coded = billed")
-else:
-    print(f"✅ OK: Only {zero_pct:.2f}% zero variance")
-    print("   Data quality is acceptable - real business variance exists")
 
-print("\n" + "=" * 80 + "\n")
-spark.stop()
+if __name__ == "__main__":
+    sys.exit(main())

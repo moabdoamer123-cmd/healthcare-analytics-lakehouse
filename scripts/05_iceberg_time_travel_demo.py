@@ -1,236 +1,128 @@
 """
-Apache Iceberg Time Travel Demo - Healthcare Analytics
+Apache Iceberg time-travel demo over the unified lakehouse catalog.
+
+Every layer now lives in the same catalog (lakehouse.bronze / .silver / .gold),
+so snapshots, history and time travel work the same way for all of them.
 
 Demonstrates:
-1. Snapshots and history tracking
-2. Query historical state
-3. Rollback to previous version
+  1. current table schema and row count
+  2. snapshot history + readable metadata tables (history / snapshots / files)
+  3. querying a previous snapshot (VERSION AS OF)
+  4. rollback guidance (Iceberg keeps the data; nothing is deleted)
 
-Run after completing the scheduled tasks in 02_silver_ingestion_iceberg.py
+Run after 02_silver_ingestion.py has populated the Silver layer.
 """
 
 import os
-from pyspark.sql import SparkSession
-from pyspark.sql.functions import current_timestamp, col
-import time
 
-# Configuration
-MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://localhost:9000")
-MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "admin")
-MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "password123")
+import lakehouse_io as lh
 
-SCHEMA_NAME = "HMD"
-ICEBERG_CATALOG = os.getenv("ICEBERG_CATALOG", "glacier_iceberg")
-MONTH_AGO = "2024-11-01"  # Adjust based on your actual data dates
-ICEBERG_CATALOG_NAME = ICEBERG_CATALOG
+TABLE = os.getenv("ICEBERG_DEMO_TABLE", "appointments")
+NAMESPACE = os.getenv("ICEBERG_DEMO_NAMESPACE", lh.SILVER)
 
 
-def setup_env(spark):
-    """Setup S3 and Iceberg catalog configuration."""
-    spark.conf.set("spark.hadoop.fs.s3a.endpoint", MINIO_ENDPOINT)
-    spark.conf.set("spark.hadoop.fs.s3a.access.key", MINIO_ACCESS_KEY)
-    spark.conf.set("spark.hadoop.fs.s3a.secret.key", MINIO_SECRET_KEY)
-    spark.conf.set("spark.hadoop.fs.s3a.path.style.access", "true")
-    spark.conf.set("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
-    spark.conf.set("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
-
-    spark.conf.set("spark.sql.catalog.glacier_iceberg", "org.apache.iceberg.spark.SparkCatalog")
-    spark.conf.set("spark.sql.catalog.glacier_iceberg.type", "hadoop")
-    spark.conf.set("spark.sql.catalog.glacier_iceberg.warehouse", f"s3a://hmd-lakehouse/iceberg/warehouse")
-    spark.conf.set("spark.sql.catalog.glacier_iceberg.io-impl", "org.apache.iceberg.aws.s3.S3FileIO")
-    spark.conf.set("spark.sql.catalog.glacier_iceberg.warehouse-impl", "org.apache.iceberg.fs.S3FileSystem")
-    spark.conf.set("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
-
-    print(f"✅ Iceberg catalog: {ICEBERG_CATALOG}")
+def show_schema(spark, target):
+    print(f"\nSchema of {target}:")
+    spark.sql(f"DESCRIBE TABLE {target}").show(truncate=False)
 
 
-def snapshot_current_state(appointments_df, catalog_name, schema_name, table_name):
-    """Take a snapshot of the current dataset."""
-    snapshot_timestamp = time.strftime("%Y%m%d_%H%M%S")
-    snapshot_id = f"snapshot_{snapshot_timestamp}"
+def show_history(spark, target):
+    print(f"\nSnapshot history of {target} (newest first):")
+    spark.sql(
+        f"""
+        SELECT made_current_at, snapshot_id, parent_id, is_current_ancestor, operation
+        FROM {target}.history
+        ORDER BY made_current_at DESC
+        """
+    ).show(truncate=False)
 
-    # Write new snapshot with explicit timestamp column
-    (
-        appointments_df
-        .withColumn("_snapshot_timestamp", current_timestamp())
-        .withColumn("_snapshot_id", f"lit('{snapshot_id}')")
-        .write
-        .mode("append")
-        .format("iceberg")
-        .option("path", f"s3a://hmd-lakehouse/iceberg/{SCHEMA_NAME}/appointments")
-        .save()
-    )
-
-    print(f"📸 Snapshot taken with ID: {snapshot_id}")
-    return snapshot_id
-
-
-def query_current_snapshot(catalog_name, schema_name, table_name, limit=10):
-    """Query the current snapshot."""
-    query = f"""
-        SELECT appointment_id, patient_id, doctor_id, appointment_date,
-               appointment_timestamp, status, is_noshow
-        FROM {catalog_name}.{schema_name}.{table_name}
-        ORDER BY appointment_timestamp DESC
-        LIMIT {limit}
-    """
-    df = spark.sql(query)
-    count = df.count()
-    print(f"\n📊 Current snapshot ({catalog_name}.{schema_name}.{table_name}):")
-    print(f"   Rows: {count}")
-    print(f"\n   Recent records:")
-    df.show(truncate=False)
-    return df, count
+    print(f"\nSnapshots of {target}:")
+    spark.sql(
+        f"""
+        SELECT snapshot_id, committed_at, operation, summary['added-records'] AS added_records
+        FROM {target}.snapshots
+        ORDER BY committed_at DESC
+        """
+    ).show(truncate=False)
 
 
-def query_history_before_date(catalog_name, schema_name, table_name, date_str):
-    """Query appointments before a specific date."""
-    query = f"""
-        SELECT appointment_id, patient_id, doctor_id, appointment_date,
-               appointment_timestamp, status, is_noshow
-        FROM {catalog_name}.{schema_name}.{table_name}
-        WHERE appointment_date < '{date_str}'
-        ORDER BY appointment_timestamp DESC
-        LIMIT 10
-    """
-    df = spark.sql(query)
-    count = df.count()
-    print(f"\n📜 Historical state before {date_str}:")
-    print(f"   Rows: {count}")
-    print(f"\n   Records:")
-    df.show(truncate=False)
-    return df, count
+def show_files(spark, target):
+    print(f"\nData files of {target}:")
+    spark.sql(
+        f"""
+        SELECT COUNT(*) AS data_files, SUM(file_size_in_bytes) AS total_bytes
+        FROM {target}.files
+        """
+    ).show(truncate=False)
 
 
-def display_history(catalog_name, schema_name, table_name):
-    """Show Iceberg table history."""
-    query = f"""
-        SELECT *
-        FROM {catalog_name}.snapshots
-        WHERE table_id IN (
-            SELECT table_id FROM {catalog_name}.tables WHERE namespace_id IN (
-                SELECT namespace_id FROM {catalog_name}.namespaces WHERE namespace_id = (
-                    SELECT namespace_id FROM {catalog_name}.namespaces WHERE namespace = array('{schema_name}')
-                )
-            )
+def main():
+    spark = lh.build_spark("HMD_Iceberg_Time_Travel_Demo")
+    lh.ensure_namespaces(spark)
+
+    target = lh.qualified(NAMESPACE, TABLE)
+    print("=" * 70)
+    print("Apache Iceberg time travel - Healthcare Analytics Lakehouse")
+    print("=" * 70)
+    print(f"Catalog:   {lh.CATALOG}")
+    print(f"Warehouse: {lh.WAREHOUSE}")
+    print(f"Table:     {target}")
+
+    if not lh.table_exists(spark, NAMESPACE, TABLE):
+        raise RuntimeError(
+            f"{target} does not exist yet - run 01_bronze_ingestion.py and "
+            "02_silver_ingestion.py first."
         )
-        ORDER BY timestamp DESC
-        LIMIT 10
-    """
-    df = spark.sql(query)
-    print(f"\n🕰️ Table history (last 10 snapshots):")
-    df.show(truncate=False)
 
-
-def display_partition_metadata(catalog_name, schema_name, table_name):
-    """Show partition evolution."""
-    query = f"""
-        SELECT *
-        FROM {catalog_name}.snapshots
-        JOIN {catalog_name}.partition_data USING (snapshot_id)
-        WHERE snapshot_id IN (
-            SELECT snapshot_id FROM {catalog_name}.snapshots
-            WHERE snapshot_id IN (
-                SELECT latest_snapshot_id FROM {catalog_name}.snapshots
-            )
-        )
-        LIMIT 10
-    """
-    df = spark.sql(query)
-    print(f"\n📊 Partition Evolution:")
-    df.show(truncate=False)
-
-
-def show_schema_info(catalog_name, schema_name, table_name):
-    """Show current schema of Iceberg table."""
-    query = f"""
-        SHOW COLUMNS FROM {catalog_name}.{schema_name}.{table_name}
-    """
-    df = spark.sql(query)
-    print(f"\n📋 Table schema:")
-    df.show(truncate=False)
-
-
-# Initialize Spark
-spark = (
-    SparkSession.builder
-    .appName("Iceberg_Time_Travel_Demo")
-    .config("spark.jars.packages",
-        "org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.4.0"
-    )
-    .config("spark.sql.shuffle.partitions", "4")
-    .getOrCreate()
-)
-
-spark.sparkContext.setLogLevel("WARN")
-print("=" * 70)
-print("🔵 Apache Iceberg Time Travel Demo - Healthcare Analytics")
-print("=" * 70)
-
-setup_env(spark)
-
-# Main demonstration
-try:
-    # Step 1: Show current schema
     print("\n" + "=" * 70)
-    print("STEP 1: GETTING CURRENT TABLE INFO")
+    print("STEP 1: current table state")
     print("=" * 70)
-    show_schema_info(ICEBERG_CATALOG_NAME, SCHEMA_NAME, "appointments")
+    show_schema(spark, target)
+    current_count = lh.row_count(spark, NAMESPACE, TABLE)
+    print(f"\nCurrent row count: {current_count}")
 
-    # Step 2: Show table history
     print("\n" + "=" * 70)
-    print("STEP 2: VIEWING ICEBERG SNAPSHOT HISTORY")
+    print("STEP 2: snapshot history")
     print("=" * 70)
-    display_history(ICEBERG_CATALOG_NAME, SCHEMA_NAME, "appointments")
+    show_history(spark, target)
 
-    # Step 3: Read current snapshot (pre-modification)
     print("\n" + "=" * 70)
-    print("STEP 3: RECORDING CURRENT STATE (BEFORE CHANGES)")
+    print("STEP 3: storage layout")
     print("=" * 70)
-    df_snapshot, count_snapshot = query_current_snapshot(
-        ICEBERG_CATALOG_NAME, SCHEMA_NAME, "appointments"
-    )
+    show_files(spark, target)
 
-    # Step 4: Query historical data
     print("\n" + "=" * 70)
-    print("STEP 4: QUERYING DATA FROM SNAPSHOT BEFORE SPECIFIC DATE")
+    print("STEP 4: time travel to an earlier snapshot")
     print("=" * 70)
-    df_history, count_history = query_history_before_date(
-        ICEBERG_CATALOG_NAME, SCHEMA_NAME, "appointments", MONTH_AGO
-    )
+    snapshots = [
+        row["snapshot_id"]
+        for row in spark.sql(
+            f"SELECT snapshot_id FROM {target}.snapshots ORDER BY committed_at DESC"
+        ).collect()
+    ]
+    if len(snapshots) < 2:
+        print("Only one snapshot exists so far - run the pipeline again to compare two versions.")
+    else:
+        previous = snapshots[1]
+        previous_count = spark.sql(
+            f"SELECT COUNT(*) AS cnt FROM {target} VERSION AS OF {previous}"
+        ).collect()[0]["cnt"]
+        print(f"Snapshot {previous} row count: {previous_count}")
+        print(f"Current snapshot row count:   {current_count}")
+        print(f"Rows added since then:        {current_count - previous_count}")
 
-    # Step 5: Show partition evolution (schema evolution demo)
     print("\n" + "=" * 70)
-    print("STEP 5: CHECKING PARTITION EVOLUTION")
+    print("DEMO SUMMARY")
     print("=" * 70)
-    # This will show recent partition stats from Iceberg metadata
-    partition_query = f"""
-        SELECT snapshot_id, start_snapshot_id,
-               added_files, removed_files
-        FROM {ICEBERG_CATALOG_NAME}.snapshots
-        WHERE latest_snapshot_id IS NOT NULL
-        ORDER BY timestamp DESC
-        LIMIT 5
-    """
-    df_partitions = spark.sql(partition_query)
-    print("\n📊 Recent partition activity:")
-    df_partitions.show(truncate=False)
-
-    # Summary
-    print("\n" + "=" * 70)
-    print("✅ DEMO SUMMARY")
-    print("=" * 70)
-    print(f"✅ Current snapshot has {count_snapshot} records")
-    print(f"✅ Historical records before {MONTH_AGO}: {count_history}")
-    print(f"✅ Iceberg table supports transactional schema evolution")
-    print(f"✅ Time-travel queries are available via Spark SQL")
+    print(f"Snapshots available: {len(snapshots)}")
+    print("Time travel:  SELECT ... FROM <table> VERSION AS OF <snapshot_id>")
+    print("Point in time: SELECT ... FROM <table> TIMESTAMP AS OF '<ts>'")
+    print("Cleanup:      python scripts/07_iceberg_maintenance.py")
     print("=" * 70)
 
-except Exception as e:
-    print(f"\n❌ Demo failed: {e}")
-    import traceback
-    traceback.print_exc()
-
-finally:
     spark.stop()
-    print("\n🚀 Spark session closed.")
+    print("\nSpark session closed.")
+
+
+if __name__ == "__main__":
+    main()
