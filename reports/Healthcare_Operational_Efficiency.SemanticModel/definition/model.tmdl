@@ -9,7 +9,7 @@ model Model
 
 annotation __PBI_TimeIntelligenceEnabled = 1
 
-annotation PBI_QueryOrder = ["dim_date","dim_doctors","dim_patients","dim_treatments","fact_appointments","fact_billing_treatments","_Measures"]
+annotation PBI_QueryOrder = ["dim_date","dim_doctors","dim_patients","dim_treatments","fact_appointments","fact_billing_treatments","_Measures","pNeonServer","pNeonDatabase"]
 
 annotation PBI_ProTooling = ["DevMode"]
 

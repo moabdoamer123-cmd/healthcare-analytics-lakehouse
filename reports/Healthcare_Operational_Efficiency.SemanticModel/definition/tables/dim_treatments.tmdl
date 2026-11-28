@@ -33,16 +33,6 @@ table dim_treatments
 
 		annotation SummarizationSetBy = Automatic
 
-	column cost
-		dataType: double
-		lineageTag: 0ffe50bf-2263-4d67-a765-e5123e08782b
-		summarizeBy: sum
-		sourceColumn: cost
-
-		annotation SummarizationSetBy = Automatic
-
-		annotation PBI_FormatHint = {"isGeneralNumber":true}
-
 	column treatment_date
 		dataType: dateTime
 		formatString: Long Date
@@ -57,17 +47,14 @@ table dim_treatments
 
 		annotation SummarizationSetBy = Automatic
 
-		annotation UnderlyingDateTimeDataType = Date
-
 	partition dim_treatments = m
 		mode: import
 		source =
 				let
-				    Source = Python.Execute("import pandas as pd#(lf)import psycopg2#(lf)#(lf)# Load Neon credentials from the project .env (kept out of this model file)#(lf)env = {}#(lf)with open(r""F:\Data Engineer\healthcare-analytics-lakehouse\.env"") as f:#(lf)    for line in f:#(lf)        line = line.strip()#(lf)        if line and not line.startswith(""#"") and ""="" in line:#(lf)            k, v = line.split(""="", 1)#(lf)            env[k.strip()] = v.strip().strip('""').strip(""'"")#(lf)#(lf)conn = psycopg2.connect(#(lf)    host=env[""NEON_HOST""], port=env.get(""NEON_PORT"", ""5432""),#(lf)    dbname=env[""NEON_DB""], user=env[""NEON_USER""],#(lf)    password=env[""NEON_PASSWORD""], sslmode=""require"", connect_timeout=15)#(lf)#(lf)# Gold tables live in the Postgres public schema (refreshed by the medallion pipeline)#(lf)dim_patients = pd.read_sql(""SELECT * FROM public.dim_patients"", conn)#(lf)dim_doctors = pd.read_sql(""SELECT * FROM public.dim_doctors"", conn)#(lf)dim_treatments = pd.read_sql(""SELECT * FROM public.dim_treatments"", conn)#(lf)dim_date = pd.read_sql(""SELECT * FROM public.dim_date"", conn)#(lf)fact_appointments = pd.read_sql(""SELECT * FROM public.fact_appointments"", conn)#(lf)fact_billing_treatments = pd.read_sql(""SELECT * FROM public.fact_billing_treatments"", conn)#(lf)#(lf)print(""Fact Billing Treatments Columns:"", fact_billing_treatments.columns.tolist())#(lf)conn.close()"),
-				    dim_treatments1 = Source{[Name="dim_treatments"]}[Value],
-				    #"Changed Type" = Table.TransformColumnTypes(dim_treatments1,{{"treatment_id", type text}, {"appointment_id", type text}, {"treatment_type", type text}, {"description", type text}, {"cost", type number}, {"treatment_date", type date}})
+				    Source = PostgreSQL.Database(pNeonServer, pNeonDatabase),
+				    Data = Value.NativeQuery(Source, "SELECT treatment_id, appointment_id, treatment_type, description, treatment_date FROM public.dim_treatments", null, [EnableFolding=true])
 				in
-				    #"Changed Type"
+				    Data
 
 	annotation PBI_ResultType = Table
 

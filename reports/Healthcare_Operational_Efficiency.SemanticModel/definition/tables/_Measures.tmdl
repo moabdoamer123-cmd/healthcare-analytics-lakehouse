@@ -33,7 +33,7 @@ table _Measures
 			VAR NoShowAppointments =
 			    CALCULATE (
 			        COUNT ( fact_appointments[appointment_id] ),
-			        LOWER ( fact_appointments[is_noshow] ) = "true"
+			        fact_appointments[is_noshow] = TRUE()
 			    )
 			RETURN
 			    DIVIDE ( NoShowAppointments, TotalAppointments, 0 )
