@@ -4,8 +4,6 @@ An end-to-end, production-grade **Healthcare Operations & Financial Analytics Pl
 
 ![Airflow DAG — all tasks succeeding](assets/airflow_dag_success.png)
 
-📊 [Project presentation](https://github.com/moabdoamer123-cmd/healthcare-analytics-lakehouse/raw/main/Healthcare_Analytics_Lakehouse_Presentation.pptx)
-
 ---
 
 ## Table of Contents
