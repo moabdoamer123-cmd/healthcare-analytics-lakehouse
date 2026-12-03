@@ -305,9 +305,9 @@ Any mismatch fails the Airflow task immediately, rather than allowing a silently
 
 ## Known Assumptions & Limitations
 
-- **Gross Margin shows $0.00**: The `revenue_variance` column shows zero for most records because the [Neon PostgreSQL source database](https://github.com/moabdoamer123-cmd/healthcare-analytics-lakehouse/blob/main/DATA_QUALITY_ISSUE.md) stores billing amounts exactly equal to treatment costs for the sample dataset used in this project. This is a *data quality issue* in the source layer, NOT a transformation bug. The transformations are correctly implemented to calculate `revenue_variance = billed_amount - treatment_cost` — the system returns zero because the source data already has zero variance.
+- **Gross Margin shows $0.00**: The `revenue_variance` column shows zero for most records because the Neon PostgreSQL source database stores billing amounts exactly equal to treatment costs for the sample dataset used in this project. This is a *data quality issue* in the source layer, NOT a transformation bug. The transformations are correctly implemented to calculate `revenue_variance = billed_amount - treatment_cost` — the system returns zero because the source data already has zero variance.
   - **Root Cause**: The source dataset (likely generated for demo purposes) configures charges where `billing.amount = treatment.cost` for every transaction.
-  - **Verification**: Run `python scripts/verify_billing_variance.py` (requires Docker) or review `DATA_QUALITY_ISSUE.md` for a detailed forensic analysis.
+  - **Verification**: Run `python scripts/verify_billing_variance.py` (requires Docker) to confirm that the zero variance is already present in the Bronze/source layer, not introduced by `scripts/03_gold_transformation.py`.
   - **Recommended Fix**:
     1. Integrate a separate GL Revenue table with real pricing variance (contracts, insurance rebates, discounts).
     2. Generate synthetic realistic data where `billing` has variance: `billing = cost * uniform(0.7, 0.95) + random(-50, +100)`.
