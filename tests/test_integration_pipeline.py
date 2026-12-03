@@ -20,6 +20,7 @@ drop what they create.
 """
 
 import os
+import socket
 import urllib.error
 import urllib.request
 import uuid
@@ -78,10 +79,25 @@ def load_dotenv():
             os.environ[key] = value
 
 
+def resolves(hostname):
+    """True when ``hostname`` resolves here, i.e. we are inside the network."""
+    try:
+        socket.getaddrinfo(hostname, None)
+        return True
+    except OSError:
+        return False
+
+
 def host_facing_url(value, default):
-    """Rewrite a compose service hostname to its published localhost port."""
+    """Rewrite a compose service hostname to its published localhost port.
+
+    The suite also runs inside an Airflow container, where the service names
+    resolve and must be left alone; only a host run needs the published ports.
+    """
     url = value or default
     for alias, host in SERVICE_ALIASES.items():
+        if resolves(alias):
+            continue
         url = url.replace(f"//{alias}:", f"//{host}:")
         url = url.replace(f"//{alias}/", f"//{host}/")
     return url.rstrip("/")
@@ -103,6 +119,27 @@ class Stack:
         self.rest_uri = rest_uri
         self.minio_endpoint = minio_endpoint
         self.warehouse = warehouse
+
+
+@pytest.fixture(scope="session")
+def lakehouse_io():
+    """Import ``scripts/lakehouse_io.py`` without the unit-test Spark session.
+
+    Overrides the fixture in ``conftest.py``, which depends on the plain local
+    ``spark`` session used by the unit tests. That session is created without
+    the Iceberg runtime, and ``build_spark()`` calls ``getOrCreate()``, which
+    would hand back that session and silently drop every catalog config — the
+    suite then dies with ``ClassNotFoundException: SparkCatalog``.
+    """
+    import sys
+
+    scripts_dir = PROJECT_ROOT / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+
+    import lakehouse_io as module
+
+    return module
 
 
 @pytest.fixture(scope="session")
@@ -204,9 +241,7 @@ class TestCatalog:
             f"TBLPROPERTIES ('write.format.default' = 'parquet')"
         )
         try:
-            rows = iceberg_spark.sql(
-                f"SELECT * FROM {namespace}.properties"
-            ).collect()
+            rows = iceberg_spark.sql(f"SHOW TBLPROPERTIES {namespace}").collect()
             properties = {row["key"]: row["value"] for row in rows}
             assert properties["write.format.default"] == "parquet"
         finally:
@@ -229,10 +264,11 @@ class TestIcebergWritePath:
             [(1, 100.0), (2, 200.0)], ["patient_id", "bill_amount"]
         )
 
-        outcome = lakehouse_io.upsert_table(
+        # ``scratch_table`` already created the empty table, so this is the
+        # MERGE INTO path the pipeline hits on every run after the first.
+        lakehouse_io.upsert_table(
             spark, first_batch, SCRATCH_NAMESPACE, name, "patient_id"
         )
-        assert outcome.startswith("created")
         assert lakehouse_io.row_count(spark, SCRATCH_NAMESPACE, name) == 2
 
         # Same batch again — an Airflow retry.
@@ -304,7 +340,10 @@ class TestIcebergWritePath:
 
         old = spark.read.option("snapshot-id", snapshot_before_alter).format("iceberg").load(target)
         assert old.count() == 1
-        assert old.collect()[0]["payment_method"] is None
+        # The old snapshot still reads with the schema it was written with: the
+        # new column is not back-filled into history.
+        assert "payment_method" not in old.columns
+        assert old.collect()[0]["bill_amount"] == 10.0
 
     def test_writes_land_in_minio(self, stack, iceberg_spark, lakehouse_io, scratch_table):
         """The catalog stores metadata only; the data files must reach the bucket."""

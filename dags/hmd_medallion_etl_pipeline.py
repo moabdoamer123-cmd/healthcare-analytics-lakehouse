@@ -407,6 +407,10 @@ with DAG(
     description="Orchestrates End-to-End Healthcare Analytics Lakehouse (Bronze -> Silver -> Gold)",
     schedule_interval="@daily",
     catchup=False,
+    # The Iceberg REST catalog keeps its metadata in SQLite, which allows a
+    # single writer. Two overlapping runs lock the catalog file and every
+    # Bronze commit fails with SQLITE_BUSY, so the DAG is serialised.
+    max_active_runs=1,
     tags=["pyspark", "minio", "medallion", "healthcare"],
 ) as dag:
 
