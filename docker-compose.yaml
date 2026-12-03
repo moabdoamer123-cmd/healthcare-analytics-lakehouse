@@ -31,6 +31,11 @@
       - POWERBI_CLIENT_ID=${POWERBI_CLIENT_ID}
       - POWERBI_CLIENT_SECRET=${POWERBI_CLIENT_SECRET}
       - POWERBI_TENANT_ID=${POWERBI_TENANT_ID}
+      # Delegated (user) auth for My workspace: a refresh token from
+      # scripts/powerbi_device_login.py, or username + password for ROPC.
+      - POWERBI_REFRESH_TOKEN=${POWERBI_REFRESH_TOKEN:-}
+      - POWERBI_USERNAME=${POWERBI_USERNAME:-}
+      - POWERBI_PASSWORD=${POWERBI_PASSWORD:-}
       
 
       - AIRFLOW__SMTP__SMTP_HOST=${SMTP_HOST}
@@ -46,6 +51,9 @@
       - ./scripts:/opt/airflow/scripts
       - ./eda:/opt/airflow/eda
       - ./logs:/opt/airflow/logs
+      # POWERBI_REFRESH_TOKEN lives here: Azure AD rotates it on every token
+      # grant, so the DAG writes the newest value back instead of going stale.
+      - ./.env:/opt/airflow/.env
       
     user: "${AIRFLOW_UID:-50000}:0"
     depends_on:
