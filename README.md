@@ -283,7 +283,7 @@ Open the Airflow UI at `http://localhost:8082` (default login `admin` / `admin`)
 
 Publishing the corrected model is manual, because a semantic model cannot be deployed from this repo (the workspace has no Fabric capacity for the Fabric APIs, and neither `pbi-tools` nor `dotnet` is installed):
 
-1. open the `.pbip` in Power BI Desktop and **Publish** it to the workspace in `POWERBI_WORKSPACE_ID`, overwriting the existing dataset;
+1. open the `.pbip` in Power BI Desktop and **Publish** it to **My workspace** — or, only if you set `POWERBI_WORKSPACE_ID`, to that workspace — overwriting the existing dataset;
 2. in *Workspace → dataset → Settings → Data source credentials*, sign in to the `pNeonServer` PostgreSQL source with the Neon user and password.
 
 Until step 2 is done the refresh API answers *"Unable to refresh the model because it references an unsupported data source"* — which is exactly what the `power_bi_refresh` task reports.
