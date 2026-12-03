@@ -1,0 +1,281 @@
+# Data Dictionary
+
+Column-level reference for every layer. Rule IDs (`BR-nn`) point to
+[`docs/BUSINESS_RULES.md`](BUSINESS_RULES.md); the implementation is the code in
+`scripts/`.
+
+## Conventions
+
+| Convention | Meaning |
+|---|---|
+| Money | `decimal` in Silver (`decimal(10,2)`), `decimal(18,2)` for Gold aggregates / `decimal(18,6)` for the allocated cost share. Never `double`, so sums are exact. |
+| Dates | `date` for calendar days, `timestamp` for event instants; all times UTC. |
+| Keys | Business keys are strings in Bronze/Silver (`patient_id`, `bill_id`, …) and keep that type in Gold. |
+| `_`-prefixed columns | Pipeline metadata (lineage, audit). Never source data, never part of a row fingerprint or a business rule. |
+| Partitioning | Bronze is partitioned by `months(_ingested_at)` (Iceberg hidden partitioning). Silver/Gold are unpartitioned so MERGE stays cheap on this data volume. |
+| Table formats | Everything is Apache Iceberg in the `lakehouse` REST catalog: `bronze.*`, `silver.*`, `gold.*`. |
+
+## 1. Source — Neon PostgreSQL, schema `raw`
+
+The ingestion source. `public.dim_* / fact_*` is the Gold **serving** copy and is
+never read as a source (see `lakehouse_io.SOURCE_MAPPING`).
+
+### `raw.patients`
+
+| Column | Type | Notes |
+|---|---|---|
+| `patient_id` | text | Business key (BR-01, BR-03) |
+| `first_name` | text | PII — redacted in Gold (BR-32) |
+| `last_name` | text | PII — redacted in Gold (BR-32) |
+| `gender` | text | `M` / `F` (BR-07) |
+| `date_of_birth` | date | ≤ today (BR-04) |
+| `contact_number` | text | PII — dropped from Gold (BR-32) |
+| `address` | text | PII — dropped from Gold (BR-32) |
+| `email` | text | PII — nulled in Gold (BR-32) |
+| `insurance_provider` | text | Retained (analytical attribute) |
+| `insurance_number` | text | PII — SHA-256 hashed in Gold (BR-32) |
+| `registration_date` | date | Reference date for `age` (BR-05) |
+| `updated_at` | timestamptz | **Added by migration 001**; incremental watermark (BR-23) |
+
+### `raw.doctors`
+
+| Column | Type | Notes |
+|---|---|---|
+| `doctor_id` | text | Business key |
+| `first_name`, `last_name` | text | PII — redacted in Gold |
+| `specialization` | text | Dimension attribute |
+| `hospital_branch` | text | Dimension attribute (report filter) |
+| `years_experience` | int | ≥ 0 (BR-08) |
+| `phone_number`, `email` | text | PII — dropped/null in Gold |
+| `updated_at` | timestamptz | Watermark |
+
+### `raw.appointments`
+
+| Column | Type | Notes |
+|---|---|---|
+| `appointment_id` | text | Business key |
+| `patient_id`, `doctor_id` | text | Foreign keys (BR-19) |
+| `appointment_date` | date | Future allowed only when `Scheduled` (BR-11) |
+| `appointment_time` | text | Padded to `HH:MM:SS` in Silver |
+| `status` | text | Normalised to the 4 allowed values (BR-10) |
+| `reason_for_visit` | text | Dimension attribute on `fact_appointments` |
+| `updated_at` | timestamptz | Watermark |
+
+### `raw.treatments`
+
+| Column | Type | Notes |
+|---|---|---|
+| `treatment_id` | text | Business key |
+| `appointment_id` | text | Foreign key (BR-19) |
+| `treatment_type` | text | Dimension attribute |
+| `cost` | numeric | ≥ 0; `0` = `FREE_OR_COVERED` (BR-13) |
+| `treatment_date` | timestamp | Event date; source of `date_key` |
+| `description` | text | Descriptive attribute |
+| `updated_at` | timestamptz | Watermark |
+
+### `raw.billing`
+
+| Column | Type | Notes |
+|---|---|---|
+| `bill_id` | text | Business key |
+| `patient_id`, `treatment_id` | text | Foreign keys (BR-19) |
+| `amount` | numeric | ≥ 0; `0` classified, never dropped (BR-14) |
+| `payment_method` | text | Report filter |
+| `payment_status` | text | `Paid` / `Pending` / `Failed` / `Refunded` (BR-15) |
+| `bill_date` | timestamp | Event date |
+| `updated_at` | timestamptz | Watermark |
+
+## 2. Bronze — `lakehouse.bronze.<table>`
+
+One table per source table (`patients`, `doctors`, `appointments`, `treatments`,
+`billing`). **Append-only history**: nothing is updated or deleted, so every
+extract batch is preserved.
+
+| Column | Type | Meaning |
+|---|---|---|
+| *all source columns* | | Exactly the projection in `SOURCE_MAPPING` (no `SELECT *`, no extra columns) |
+| `_ingested_at` | timestamp | Batch timestamp, identical for the whole run; the partition column (`months(_ingested_at)`) and the primary dedup ordering key (BR-02) |
+| `_ingestion_run_id` | string | Airflow run id (or `manual-<hex>`); lets Silver scope itself to one batch (BR-26) |
+| `_source_table` | string | Logical table name; lineage and reconciliation |
+| `_row_hash` | long | `xxhash64` over every source column cast to string — a stable fingerprint that breaks ties inside one batch (BR-02) |
+
+### `lakehouse.bronze._watermarks`
+
+Append-only watermark history (newest row wins).
+
+| Column | Type | Meaning |
+|---|---|---|
+| `table_name` | string | Source table |
+| `watermark` | timestamp | Maximum `updated_at` actually received in the batch that wrote it |
+| `run_id` | string | Run that advanced the watermark |
+| `recorded_at` | timestamp | When it was recorded (only after a successful append, BR-24) |
+
+## 3. Silver — `lakehouse.silver.<table>`
+
+Current valid state, one row per business key, written with `MERGE INTO`.
+Every table keeps its Bronze lineage columns (`_ingested_at`,
+`_ingestion_run_id`, `_source_table`, `_row_hash`); the columns below are the
+source columns plus the derived ones.
+
+### `lakehouse.silver.patients`
+
+| Column | Type | Meaning |
+|---|---|---|
+| `patient_id` | string | Key (trimmed) |
+| `first_name`, `last_name` | string | Title-cased, trimmed |
+| `gender` | string | Upper-cased, `M`/`F` |
+| `date_of_birth`, `registration_date` | date | Cast to `date` |
+| `contact_number`, `address`, `email` | string | Trimmed (e-mail only) |
+| `insurance_provider`, `insurance_number` | string | Unmodified |
+| `age` | int | `floor((registration_date - date_of_birth)/365.25)` — event-date age, immutable (BR-05) |
+
+### `lakehouse.silver.doctors`
+
+`doctor_id`, `first_name`, `last_name`, `specialization` (title-cased),
+`hospital_branch`, `years_experience` (int), `phone_number`, `email`, plus lineage.
+
+### `lakehouse.silver.appointments`
+
+| Column | Type | Meaning |
+|---|---|---|
+| `appointment_id`, `patient_id`, `doctor_id` | string | Keys / FKs (trimmed) |
+| `appointment_date` | date | Business date |
+| `appointment_time` | string | Padded `HH:MM:SS` |
+| `status` | string | One of the 4 canonical values (BR-10) |
+| `reason_for_visit` | string | Free text |
+| `appointment_timestamp` | timestamp | `appointment_date` + `appointment_time` |
+| `is_noshow` | boolean | `status = 'No-Show'` (BR-12) |
+
+### `lakehouse.silver.treatments`
+
+| Column | Type | Meaning |
+|---|---|---|
+| `treatment_id`, `appointment_id` | string | Key / FK |
+| `treatment_type` | string | Title-cased |
+| `cost` | decimal(10,2) | Quoted source values unwrapped and cast (BR-13) |
+| `treatment_date` | timestamp | Event instant |
+| `description` | string | Free text |
+| `treatment_cost_status` | string | `FREE_OR_COVERED` / `STANDARD_COST` / `UNKNOWN` |
+
+### `lakehouse.silver.billing`
+
+| Column | Type | Meaning |
+|---|---|---|
+| `bill_id`, `patient_id`, `treatment_id` | string | Key / FKs |
+| `amount` | decimal(10,2) | Quoted source values unwrapped and cast (BR-14) |
+| `payment_method`, `payment_status` | string | Title-cased; status validated (BR-15) |
+| `bill_date` | timestamp | Event instant |
+| `billing_status` | string | `COVERED_BY_INSURANCE` / `ZERO_AMOUNT_NO_INSURANCE` / `STANDARD_BILL` / `UNKNOWN` |
+
+## 4. Quarantine — `lakehouse.silver.quarantine_<table>`
+
+Append-only rejection history: one table per source table, same columns as the
+Silver table plus the audit columns below. Nothing is ever overwritten (BR-20,
+BR-21).
+
+| Column | Type | Meaning |
+|---|---|---|
+| `_dq_failure_reason` | string | All failed rules, `"; "`-separated (BR-22) |
+| `_quarantined_at` | timestamp | Detection time |
+| `_source_table` | string | Logical table |
+| `_run_id` | string | Airflow run that rejected the row |
+| `_detected_at` | timestamp | Audit stamp written with the append |
+
+## 5. Gold — `lakehouse.gold.<table>` (star schema)
+
+Four dimensions and five facts. Grain per table is documented in
+`GOLD_TABLE_SPECS` and tested by `tests/test_schema_contracts.py`.
+
+### `dim_patients` — one row per patient
+
+| Column | Meaning |
+|---|---|
+| `patient_id` | Key |
+| `gender` | Analytical attribute |
+| `date_of_birth` | Date (no name, e-mail, phone, address — BR-32) |
+| `age` | Event-date age |
+| `age_group` | `Pediatric` (<18) / `Adult` (18–59) / `Senior` (60+) |
+| `insurance_provider` | Report filter |
+| `registration_date` | Cohort date |
+
+### `dim_doctors` — one row per doctor
+
+`doctor_id`, `specialization`, `hospital_branch`, `years_experience`,
+`experience_level` (`Junior` / `Mid-Level` / `Senior`).
+
+### `dim_treatments` — one row per treatment (descriptive only, **no cost**)
+
+`treatment_id`, `appointment_id`, `treatment_type`, `description`,
+`treatment_date` (used by the `dim_date` relationship).
+
+### `dim_date` — one row per calendar day
+
+`date_key`, `year`, `quarter`, `month`, `month_name`, `day`, `day_of_week`,
+`day_name`, `is_weekend`. Range = min/max of appointment, treatment and bill
+dates.
+
+### `fact_appointments` — one row per appointment
+
+`appointment_id`, `patient_id`, `doctor_id`, `date_key`,
+`appointment_timestamp`, `appointment_status`, `is_noshow`,
+`reason_for_visit`.
+
+### `fact_treatments` — one row per treatment event
+
+`treatment_id`, `appointment_id`, `patient_id`, `doctor_id`, `treatment_type`,
+`description`, `treatment_cost`, `treatment_cost_status`, `date_key`.
+
+### `fact_billing` — one row per bill
+
+`bill_id`, `patient_id`, `treatment_id`, `doctor_id`, `date_key`,
+`payment_method`, `payment_status`, `billed_amount`, `billing_status`,
+`is_paid`.
+
+### `fact_billing_treatments` — one row per bill (bill-grain, cost allocated)
+
+| Column | Meaning |
+|---|---|
+| `bill_id` | Key |
+| `patient_id`, `treatment_id`, `appointment_id`, `doctor_id` | Keys |
+| `hospital_branch` | Denormalised for the branch filter |
+| `treatment_type` | Denormalised |
+| `date_key` | Bill date |
+| `payment_method`, `payment_status` | Report filters |
+| `billed_amount` | The bill's own amount |
+| `treatment_cost` | **Allocated share**: `treatment.cost / number_of_bills_for_that_treatment` (decimal(18,6), deliberately unrounded) so `SUM` never double counts (BR-17) |
+| `revenue_variance` | `billed_amount - treatment_cost` |
+| `is_paid` | `payment_status = 'Paid'` |
+
+### `fact_treatment_financials` — one row per treatment (corrected grain)
+
+| Column | Meaning |
+|---|---|
+| `treatment_id` | Key |
+| `appointment_id`, `patient_id`, `doctor_id` | Keys |
+| `treatment_type` | Attribute |
+| `date_key` | Treatment date |
+| `bill_count` | Number of bills for this treatment |
+| `total_billed_amount` | Billing **pre-aggregated to `treatment_id`** before the join (BR-17) |
+| `treatment_cost` | The treatment's own cost |
+| `revenue_variance` | `total_billed_amount - treatment_cost` (BR-16) |
+
+## 6. Serving layer — Neon PostgreSQL, schema `public`
+
+`public.dim_patients`, `public.dim_doctors`, `public.dim_treatments`,
+`public.dim_date`, `public.fact_appointments`, `public.fact_treatments`,
+`public.fact_billing`, `public.fact_billing_treatments`,
+`public.fact_treatment_financials` — same columns and grain as the Gold tables
+above. Published by a stage-then-swap (`<table>__staging` → `DROP` + `RENAME` in
+one transaction), so Power BI never reads a half-written table. Power BI reads
+this layer through the native PostgreSQL connector (`pNeonServer`,
+`pNeonDatabase`).
+
+## 7. PII classification
+
+| Class | Columns | Where it may live |
+|---|---|---|
+| Direct identifier | `first_name`, `last_name`, `email`, `contact_number`, `phone_number`, `address`, `insurance_number` | `raw.*`, Bronze, Silver (restricted layers) |
+| Pseudonymised | `insurance_number` → SHA-256 | Gold (`dim_patients`, when present) |
+| Redacted | names → `REDACTED`, e-mail → `NULL` | Gold |
+| Key only | `patient_id`, `doctor_id` | Gold, Power BI |
+| Non-identifying | `gender`, `date_of_birth`, `age`, `age_group`, dates, branch, specialization, money | Gold, Power BI |
