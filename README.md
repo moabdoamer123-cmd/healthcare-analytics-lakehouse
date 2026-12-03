@@ -79,6 +79,9 @@ healthcare-analytics-lakehouse/
 │   ├── apply_neon_migrations.py          # Applies scripts/migrations/*.sql to Neon
 │   ├── bootstrap_neon_raw_source.py      # Creates the raw source schema and seeds it
 │   ├── verify_billing_variance.py        # Forensic check of the zero-variance source data
+│   ├── powerbi_device_login.py          # One-time delegated Power BI login (device code) → writes POWERBI_REFRESH_TOKEN
+│   ├── powerbi_verify_refresh.py        # Inspect refresh history + keep the rotated token chain healthy
+│   ├── powerbi_refresh_schedule.py      # Show / enable / disable the Power BI scheduled refresh
 │   ├── migrations/                       # raw.* watermark column + trigger
 │   └── diagnose_neon.py                  # Neon connectivity diagnostics
 ├── tests/                                # pytest suite (unit + integration markers)
@@ -257,7 +260,13 @@ Three interactive pages, built on the Gold star schema — branded header with a
 
 Create a `.env` file in the repo root (it is git-ignored) with your own credentials — never commit real secrets. No `.env.example` is shipped, so build the file from the variable list below.
 
-Required variables: `NEON_HOST/PORT/DB/USER/PASSWORD`, `MINIO_ENDPOINT/ACCESS_KEY/SECRET_KEY`, `ICEBERG_CATALOG` / `ICEBERG_REST_URI` / `ICEBERG_WAREHOUSE` (defaulted in `docker-compose.yaml` to `lakehouse` / `http://iceberg-rest:8181` / `s3://hmd-lakehouse/warehouse`), `POSTGRES_USER/PASSWORD/DB` (Airflow metadata), `AIRFLOW_FERNET_KEY` (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`), and optionally `POWERBI_TENANT_ID/CLIENT_ID/CLIENT_SECRET/DATASET_ID` for the automated refresh step plus `SMTP_*` for Airflow email alerts.
+Required variables: `NEON_HOST/PORT/DB/USER/PASSWORD`, `MINIO_ENDPOINT/ACCESS_KEY/SECRET_KEY`, `ICEBERG_CATALOG` / `ICEBERG_REST_URI` / `ICEBERG_WAREHOUSE` (defaulted in `docker-compose.yaml` to `lakehouse` / `http://iceberg-rest:8181` / `s3://hmd-lakehouse/warehouse`), `POSTGRES_USER/PASSWORD/DB` (Airflow metadata), `AIRFLOW_FERNET_KEY` (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`), and optionally `SMTP_*` for Airflow email alerts.
+
+For the automated Power BI refresh (`power_bi_refresh` task), set `POWERBI_TENANT_ID`, `POWERBI_CLIENT_ID`, `POWERBI_DATASET_ID`, and a delegated credential — **not** a service principal, which Power BI refuses on *My workspace* (`403 API is not accessible for application`):
+
+- `POWERBI_REFRESH_TOKEN` — a delegated refresh token minted once with `python scripts/powerbi_device_login.py` (device-code flow; MFA is fine because a human is present). Azure AD rotates this token on every grant, so the DAG persists the newest value back to `.env` (mounted into the container) automatically.
+- `POWERBI_USERNAME` + `POWERBI_PASSWORD` — ROPC password grant, only works when the account has no MFA / Conditional Access challenge. If both are set, `POWERBI_REFRESH_TOKEN` takes precedence.
+- Leave `POWERBI_WORKSPACE_ID` **empty** so the request targets `https://api.powerbi.com/v1.0/myorg/datasets/{id}/refreshes` (My workspace; the free tier supports only My workspace). A non-empty value must be a GUID and switches to the group endpoint. `POWERBI_CLIENT_SECRET` is no longer used by the refresh task.
 
 **2. Launch the stack**
 
@@ -280,6 +289,8 @@ Publishing the corrected model is manual, because a semantic model cannot be dep
 2. in *Workspace → dataset → Settings → Data source credentials*, sign in to the `pNeonServer` PostgreSQL source with the Neon user and password.
 
 Until step 2 is done the refresh API answers *"Unable to refresh the model because it references an unsupported data source"* — which is exactly what the `power_bi_refresh` task reports.
+
+The automated refresh runs as the **dataset owner** using delegated auth (see Getting Started). After the first successful run you can manage the Power BI *scheduled* refresh with `python scripts/powerbi_refresh_schedule.py --show` / `--enable --time HH:MM` / `--disable`, and inspect recent runs with `python scripts/powerbi_verify_refresh.py`. Both keep the rotated refresh-token chain healthy by writing the new token back to `.env`.
 
 ## Reconciliation & Data Integrity
 

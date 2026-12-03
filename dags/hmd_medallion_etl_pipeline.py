@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import requests
 import time
@@ -7,6 +8,7 @@ import psycopg2
 import boto3
 from botocore.exceptions import ClientError, EndpointConnectionError
 from datetime import datetime, timedelta
+from pathlib import Path
 from airflow import DAG
 from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
@@ -137,17 +139,177 @@ def _refresh_failure_detail(entry):
     return message or code or str(raw)
 
 
+POWERBI_SCOPE = "https://analysis.windows.net/powerbi/api/Dataset.ReadWrite.All"
+# Mounted from the project root in docker-compose.yaml so a rotated token can be
+# written back; the container environment only ever holds the value it started with.
+POWERBI_ENV_FILE = Path(os.getenv("POWERBI_ENV_FILE", "/opt/airflow/.env"))
+
+# Azure AD reports the real reason in error_description; these are the ones a
+# headless delegated login actually hits, spelled out so the Airflow log says
+# what to fix instead of just "invalid_grant".
+_AADSTS_REASONS = {
+    "AADSTS50076": "multi-factor authentication is required and a scheduled job cannot answer an MFA prompt",
+    "AADSTS50079": "the account must enrol in multi-factor authentication first",
+    "AADSTS50074": "strong authentication is required by a Conditional Access policy",
+    "AADSTS50158": "an external security challenge (Conditional Access) must be completed in a browser",
+    "AADSTS50126": "wrong username or password",
+    "AADSTS65001": "consent for the Power BI API scope has not been granted for this user",
+    "AADSTS70000": "the refresh token is revoked or invalid",
+    "AADSTS70008": "the refresh token is expired or was already rotated",
+    "AADSTS700082": "the refresh token expired (90-day limit)",
+    "AADSTS700084": "the refresh token expired through inactivity",
+    "AADSTS7000218": "the app is treated as confidential: enable 'Allow public client flows' on the registration",
+    "AADSTS90002": "tenant not found",
+}
+
+
+def _aadsts_code(description):
+    """Pull the AADSTSxxxxx code out of an Azure AD error_description."""
+    for token in re.split(r"[\s:,]+", description or ""):
+        if token.startswith("AADSTS"):
+            return token
+    return None
+
+
+def _auth_failure(response):
+    """Secret-free one-line reason for a failed token request."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return f"HTTP {response.status_code}"
+    description = payload.get("error_description") or payload.get("error") or ""
+    code = _aadsts_code(description)
+    parts = [f"HTTP {response.status_code}"]
+    if code:
+        parts.append(code)
+    if _AADSTS_REASONS.get(code):
+        parts.append(_AADSTS_REASONS[code])
+    elif description:
+        # Keep only the first line: the rest is trace ids / timestamps.
+        parts.append(description.strip().splitlines()[0][:300])
+    return " | ".join(parts)
+
+
+def _pbi_error(response):
+    """Power BI error message from the response body, without credentials."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return (response.text or "").strip()[:300] or "no response body"
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            return error.get("message") or str(error.get("code") or error)[:300]
+        return payload.get("Message") or payload.get("message") or str(payload)[:300]
+    return str(payload)[:300]
+
+
+def _get_delegated_powerbi_token(tenant_id, client_id, username, password, refresh_token):
+    """Exchange the user's own credentials for a Power BI access token.
+
+    A service principal cannot reach My workspace (Power BI answers
+    `403 API is not accessible for application`), so the refresh has to run as
+    the dataset owner. Two delegated grants are supported:
+
+      * POWERBI_REFRESH_TOKEN  — the delegated token obtained once with
+        `scripts/powerbi_device_login.py`; survives MFA and is the right choice
+        for a scheduled run.
+      * POWERBI_USERNAME + POWERBI_PASSWORD — ROPC password grant; only works
+        when the account has no MFA / Conditional Access challenge.
+    """
+    token_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
+    scope = f"{POWERBI_SCOPE} offline_access"
+
+    if refresh_token:
+        print("🔐 Acquiring delegated Power BI token (refresh_token grant)...")
+        grant = {
+            "grant_type": "refresh_token",
+            "client_id": client_id,
+            "refresh_token": refresh_token,
+            "scope": scope,
+        }
+    elif username and password:
+        print("🔐 Acquiring delegated Power BI token (password/ROPC grant)...")
+        grant = {
+            "grant_type": "password",
+            "client_id": client_id,
+            "username": username,
+            "password": password,
+            "scope": scope,
+        }
+    else:
+        raise ValueError(
+            "Delegated Power BI auth is not configured: set POWERBI_REFRESH_TOKEN, "
+            "or POWERBI_USERNAME + POWERBI_PASSWORD in .env"
+        )
+
+    token_res = requests.post(token_url, data=grant, timeout=30)
+    if token_res.status_code != 200:
+        raise PermissionError(f"❌ Power BI token request rejected: {_auth_failure(token_res)}")
+
+    access_token = token_res.json().get("access_token")
+    if not access_token:
+        raise PermissionError("❌ Power BI token response contained no access_token")
+
+    issued = token_res.json().get("refresh_token")
+    if issued and issued != refresh_token:
+        # Azure AD invalidates the previous token shortly after issuing a new
+        # one, so the rotated value has to be persisted or the next scheduled
+        # run fails with invalid_grant. Never log the value itself.
+        if _persist_refresh_token(issued):
+            print("      ℹ️ Rotated refresh token written back to .env")
+        else:
+            print("      ⚠️ A rotated refresh token was issued: update POWERBI_REFRESH_TOKEN in .env")
+    print("      ✅ Delegated Power BI token acquired")
+    return access_token
+
+
+def _env_file_value(name):
+    """Read one key from the mounted .env (the newest rotated credential)."""
+    try:
+        for line in POWERBI_ENV_FILE.read_text(encoding="utf-8").splitlines():
+            key, _, raw = line.partition("=")
+            if key.strip() == name:
+                return raw.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return None
+
+
+def _persist_refresh_token(token):
+    """Write a rotated refresh token back to .env; True when it was stored."""
+    try:
+        lines = POWERBI_ENV_FILE.read_text(encoding="utf-8").splitlines()
+        updated, replaced = [], False
+        for line in lines:
+            if line.split("=", 1)[0].strip() == "POWERBI_REFRESH_TOKEN":
+                updated.append(f"POWERBI_REFRESH_TOKEN={token}")
+                replaced = True
+            else:
+                updated.append(line)
+        if not replaced:
+            updated.append(f"POWERBI_REFRESH_TOKEN={token}")
+        POWERBI_ENV_FILE.write_text("\n".join(updated) + "\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
 def trigger_power_bi_refresh():
-    """Trigger the semantic model refresh and poll until it reaches a final status."""
-    print("🚀 Initiating Power BI Semantic Model Refresh...")
+    """Trigger the semantic model refresh as the user and poll until it finishes."""
+    print("🚀 Initiating Power BI Semantic Model Refresh (delegated user auth)...")
 
     tenant_id = os.getenv("POWERBI_TENANT_ID")
     client_id = os.getenv("POWERBI_CLIENT_ID")
-    client_secret = os.getenv("POWERBI_CLIENT_SECRET")
     dataset_id = os.getenv("POWERBI_DATASET_ID")
     workspace_id = os.getenv("POWERBI_WORKSPACE_ID")
+    username = os.getenv("POWERBI_USERNAME")
+    password = os.getenv("POWERBI_PASSWORD")
+    # The .env file is authoritative: it holds the newest rotated token, while
+    # the container environment keeps the value it was started with.
+    refresh_token = _env_file_value("POWERBI_REFRESH_TOKEN") or os.getenv("POWERBI_REFRESH_TOKEN")
 
-    if not all([tenant_id, client_id, client_secret, dataset_id]):
+    if not all([tenant_id, client_id, dataset_id]):
         print("⚠️ Power BI Credentials not fully configured in .env. Skipping API call for local dry-run.")
         return
 
@@ -157,17 +319,10 @@ def trigger_power_bi_refresh():
     if workspace_id:
         _require_guid("POWERBI_WORKSPACE_ID", workspace_id)
 
-    # 1. Fetch OAuth Access Token
-    token_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
-    token_data = {
-        "grant_type": "client_credentials",
-        "client_id": client_id,
-        "client_secret": client_secret,
-        "scope": "https://analysis.windows.net/powerbi/api/.default",
-    }
-    token_res = requests.post(token_url, data=token_data, timeout=30)
-    token_res.raise_for_status()
-    access_token = token_res.json().get("access_token")
+    # 1. Fetch a delegated OAuth access token for the dataset owner.
+    access_token = _get_delegated_powerbi_token(
+        tenant_id, client_id, username, password, refresh_token
+    )
 
     # 2. Trigger Refresh using Group Endpoint (Workspace explicit URL)
     if workspace_id:
@@ -175,9 +330,16 @@ def trigger_power_bi_refresh():
     else:
         refresh_url = f"https://api.powerbi.com/v1.0/myorg/datasets/{dataset_id}/refreshes"
 
+    target = f"workspace {workspace_id}" if workspace_id else "My workspace"
+    print(f"      📍 Target: {target} / dataset {dataset_id}")
+
     headers = {"Authorization": f"Bearer {access_token}"}
     refresh_res = requests.post(refresh_url, headers=headers, timeout=30)
-    refresh_res.raise_for_status()
+    if refresh_res.status_code not in (200, 202):
+        raise Exception(
+            f"❌ Power BI refresh request rejected: HTTP {refresh_res.status_code} — "
+            f"{_pbi_error(refresh_res)}"
+        )
     print("      ✅ Power BI refresh triggered via API")
 
     # Step 3: Poll refresh status until completed or failed
@@ -187,7 +349,11 @@ def trigger_power_bi_refresh():
     for attempt in range(1, max_retries + 1):
         time.sleep(retry_interval)
         status_response = requests.get(refresh_url, headers=headers, timeout=30)
-        status_response.raise_for_status()
+        if status_response.status_code != 200:
+            raise Exception(
+                f"❌ Power BI refresh status check failed: HTTP {status_response.status_code} — "
+                f"{_pbi_error(status_response)}"
+            )
         payload = status_response.json()
 
         # The refresh-history endpoint returns {"value": [...]}; a bare list is
@@ -208,9 +374,15 @@ def trigger_power_bi_refresh():
         status = latest.get("status", "Unknown")
 
         if status == "Completed":
-            finish_time = latest.get("finishTime", "unknown")
-            duration = latest.get("frameDurationInMs", 0) / 1000
-            print(f"      ✅ Power BI refresh COMPLETED in {duration:.1f}s ({finish_time})")
+            # The refresh-history endpoint uses endTime; frameDurationInMs only
+            # appears on some tenants, so fall back to the timestamps.
+            end_time = latest.get("endTime") or latest.get("finishTime") or "unknown"
+            duration_ms = latest.get("durationInMs") or latest.get("frameDurationInMs")
+            if duration_ms is not None:
+                seconds = f"{float(duration_ms) / 1000:.1f}s"
+            else:
+                seconds = "unknown duration"
+            print(f"      ✅ Power BI refresh COMPLETED in {seconds} (finished {end_time})")
             return True
         elif status == "Failed":
             # The reason is nested in serviceExceptionJson as
