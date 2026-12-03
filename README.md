@@ -18,6 +18,8 @@ An end-to-end, production-grade **Healthcare Operations & Financial Analytics Pl
 - [Getting Started](#getting-started)
 - [Reconciliation & Data Integrity](#reconciliation--data-integrity)
 - [Known Assumptions & Limitations](#known-assumptions--limitations)
+- [Data Dictionary](docs/DATA_DICTIONARY.md)
+- [Business Rules](docs/BUSINESS_RULES.md)
 
 ---
 
@@ -74,6 +76,7 @@ healthcare-analytics-lakehouse/
 │   ├── 05_iceberg_time_travel_demo.py    # Time travel & snapshot history demo
 │   ├── 06_iceberg_validation.py          # Iceberg validation suite
 │   ├── 07_iceberg_maintenance.py         # rewrite_data_files + expire_snapshots
+│   ├── 08_iceberg_schema_evolution_demo.py # ALTER TABLE ADD COLUMN / type promotion demo
 │   ├── apply_neon_migrations.py          # Applies scripts/migrations/*.sql to Neon
 │   ├── bootstrap_neon_raw_source.py      # Creates the raw source schema and seeds it
 │   ├── verify_billing_variance.py        # Forensic check of the zero-variance source data
@@ -83,6 +86,7 @@ healthcare-analytics-lakehouse/
 │   ├── migrations/                       # raw.* watermark column + trigger
 │   └── diagnose_neon.py                  # Neon connectivity diagnostics
 ├── tests/                                # pytest suite (unit + integration markers)
+├── docs/                                 # Data dictionary + centralized business rules
 ├── reports/                              # Power BI Project (.pbip) — semantic model + report
 ├── assets/                               # README screenshots
 ├── docker-compose.yaml
@@ -178,6 +182,16 @@ Other flags: `--target-file-size-bytes` (compaction target, default 128 MiB), `-
 | Snapshot history | `SELECT * FROM lakehouse.silver.appointments.snapshots` / `.history` |
 | Schema evolution | `ALTER TABLE lakehouse.silver.appointments ADD COLUMN ...` |
 
+### Schema evolution
+
+`scripts/08_iceberg_schema_evolution_demo.py` proves the evolution path on a throwaway table (`lakehouse.silver._schema_evolution_demo`, dropped at the end): it writes two rows, runs `ALTER TABLE ... ADD COLUMN`, promotes `INT` → `BIGINT`, then reads the **pre-change snapshot** (which still has its old schema and rows) next to the current table (which has the new column, `NULL` on the old rows). Both operations are metadata-only — no data rewrite, no snapshot invalidation:
+
+```bash
+python /opt/airflow/scripts/08_iceberg_schema_evolution_demo.py
+```
+
+The pipeline itself relies on the same mechanism: `lh.upsert_table` compares the DataFrame schema with the live table and rebuilds once when a column was added or removed, then resumes `MERGE INTO` on the next run.
+
 `scripts/05_iceberg_time_travel_demo.py` walks through schema, snapshot history, data files and a previous snapshot; `scripts/06_iceberg_validation.py` re-checks row accounting, schema/lineage, data quality, the nine Gold tables, Iceberg metadata and that the maintenance procedures are callable.
 
 ## Gold Layer — Star Schema
@@ -258,7 +272,7 @@ Three interactive pages, built on the Gold star schema — branded header with a
 
 Create a `.env` file in the repo root (it is git-ignored) with your own credentials — never commit real secrets. No `.env.example` is shipped, so build the file from the variable list below.
 
-Required variables: `NEON_HOST/PORT/DB/USER/PASSWORD`, `MINIO_ENDPOINT/ACCESS_KEY/SECRET_KEY`, `ICEBERG_CATALOG` / `ICEBERG_REST_URI` / `ICEBERG_WAREHOUSE` (defaulted in `docker-compose.yaml` to `lakehouse` / `http://iceberg-rest:8181` / `s3://hmd-lakehouse/warehouse`), `POSTGRES_USER/PASSWORD/DB` (Airflow metadata), `AIRFLOW_FERNET_KEY` (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`), and optionally `SMTP_*` for Airflow email alerts.
+Required variables: `NEON_HOST/PORT/DB/USER/PASSWORD`, `MINIO_ENDPOINT/ACCESS_KEY/SECRET_KEY`, `ICEBERG_CATALOG` / `ICEBERG_REST_URI` / `ICEBERG_WAREHOUSE` (defaulted in `docker-compose.yaml` to `lakehouse` / `http://iceberg-rest:8181` / `s3://hmd-lakehouse/warehouse`), `POSTGRES_USER/PASSWORD/DB` (Airflow metadata), `AIRFLOW_ADMIN_USERNAME` / `AIRFLOW_ADMIN_PASSWORD` (the UI account created by `airflow-init` — no default password is shipped, and `docker compose` refuses to start without it), `AIRFLOW_FERNET_KEY` (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`), and optionally `SMTP_*` for Airflow email alerts.
 
 For the automated Power BI refresh (`power_bi_refresh` task), set `POWERBI_TENANT_ID`, `POWERBI_CLIENT_ID`, `POWERBI_DATASET_ID`, and a delegated credential — **not** a service principal, which Power BI refuses on *My workspace* (`403 API is not accessible for application`):
 
@@ -275,7 +289,7 @@ docker compose up -d
 
 **3. Trigger the pipeline**
 
-Open the Airflow UI at `http://localhost:8082` (default login `admin` / `admin`) and trigger `hmd_medallion_etl_pipeline`.
+Open the Airflow UI at `http://localhost:8082` and sign in with `AIRFLOW_ADMIN_USERNAME` / `AIRFLOW_ADMIN_PASSWORD` from `.env` (the username defaults to `admin`), then trigger `hmd_medallion_etl_pipeline`.
 
 **4. Connect Power BI**
 

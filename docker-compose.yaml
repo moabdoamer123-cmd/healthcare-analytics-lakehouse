@@ -188,7 +188,7 @@
             --lastname User \
             --role Admin \
             --email admin@hmd.lakehouse \
-            --password ${AIRFLOW_ADMIN_PASSWORD:-airflow_admin_default_change_me}
+            --password ${AIRFLOW_ADMIN_PASSWORD:?AIRFLOW_ADMIN_PASSWORD must be set in .env — no default admin password is shipped}
       restart: on-failure
 
     airflow-webserver:
