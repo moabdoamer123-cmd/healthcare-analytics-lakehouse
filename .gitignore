@@ -27,12 +27,6 @@ gold_export/
 .vscode/
 .idea/
 
-# Local tooling, agent scratch space & transient artefacts
-.claude/
-.cloud-attachments/
-memory/
-today.js
-
 # Test / lint caches
 .pytest_cache/
 .mypy_cache/
