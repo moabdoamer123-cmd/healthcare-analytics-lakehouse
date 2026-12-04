@@ -23,11 +23,11 @@
                       "Entity": "_Measures"
                     }
                   },
-                  "Property": "Total Billed Revenue"
+                  "Property": "Total Billed Amount"
                 }
               },
-              "queryRef": "_Measures.Total Billed Revenue",
-              "nativeQueryRef": "Total Billed Revenue"
+              "queryRef": "_Measures.Total Billed Amount",
+              "nativeQueryRef": "Total Billed Amount"
             }
           ]
         }
@@ -42,7 +42,7 @@
                     "Entity": "_Measures"
                   }
                 },
-                "Property": "Total Billed Revenue"
+                "Property": "Total Billed Amount"
               }
             },
             "direction": "Descending"

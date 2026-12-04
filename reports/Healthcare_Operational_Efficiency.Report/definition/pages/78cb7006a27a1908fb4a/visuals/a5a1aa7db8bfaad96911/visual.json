@@ -42,11 +42,11 @@
                       "Entity": "_Measures"
                     }
                   },
-                  "Property": "Total Billed Revenue"
+                  "Property": "Total Billed Amount"
                 }
               },
-              "queryRef": "_Measures.Total Billed Revenue",
-              "nativeQueryRef": "Total Billed Revenue"
+              "queryRef": "_Measures.Total Billed Amount",
+              "nativeQueryRef": "Total Billed Amount"
             },
             {
               "field": {
@@ -350,7 +350,7 @@
             }
           },
           "selector": {
-            "metadata": "_Measures.Total Billed Revenue"
+            "metadata": "_Measures.Total Billed Amount"
           }
         }
       ],

@@ -8,13 +8,6 @@ table dim_date
 		summarizeBy: none
 		sourceColumn: date_key
 
-		variation Variation
-			isDefault
-			relationship: 533b7818-1fe0-467f-8eab-64c5afc6eec1
-			defaultHierarchy: LocalDateTable_40976800-8d97-415f-9e37-f2c668959669.'Date Hierarchy'
-
-		changedProperty = IsHidden
-
 		annotation SummarizationSetBy = Automatic
 
 	column year
