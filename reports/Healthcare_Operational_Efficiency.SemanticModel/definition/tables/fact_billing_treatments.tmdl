@@ -83,7 +83,7 @@ table fact_billing_treatments
 		annotation SummarizationSetBy = Automatic
 
 	column billed_amount
-		dataType: double
+		dataType: decimal
 		formatString: \$#,0;(\$#,0);\$#,0
 		lineageTag: bcfec777-b1db-42b5-a07b-b006455c98b5
 		summarizeBy: sum
@@ -94,7 +94,7 @@ table fact_billing_treatments
 		annotation PBI_FormatHint = {"currencyCulture":"en-US"}
 
 	column treatment_cost
-		dataType: double
+		dataType: decimal
 		lineageTag: 1cbefb86-bd6d-4b63-affc-b807151a7af1
 		summarizeBy: sum
 		sourceColumn: treatment_cost
@@ -104,8 +104,8 @@ table fact_billing_treatments
 		annotation PBI_FormatHint = {"isGeneralNumber":true}
 
 	column revenue_variance
-		dataType: double
-		formatString: 0
+		dataType: decimal
+		formatString: \$#,0.00;(\$#,0.00);\$#,0.00
 		lineageTag: f0e5b5d2-597a-452c-8880-2ff4213916fc
 		summarizeBy: sum
 		sourceColumn: revenue_variance

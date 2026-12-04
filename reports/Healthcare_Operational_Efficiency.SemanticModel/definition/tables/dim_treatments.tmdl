@@ -40,11 +40,6 @@ table dim_treatments
 		summarizeBy: none
 		sourceColumn: treatment_date
 
-		variation Variation
-			isDefault
-			relationship: f2ec4eb9-01c9-49e4-aa80-d58b73af6157
-			defaultHierarchy: LocalDateTable_c7e4cd3e-0b5a-462a-8d80-e120123e9741.'Date Hierarchy'
-
 		annotation SummarizationSetBy = Automatic
 
 	partition dim_treatments = m

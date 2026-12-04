@@ -1,12 +1,6 @@
 table _Measures
 	lineageTag: debcf92a-6cf7-4331-9255-63633cd5c4d1
 
-	measure 'Total Billed Revenue' = SUM(fact_billing_treatments[billed_amount])
-		formatString: \$#,0.00;(\$#,0.00);\$#,0.00
-		lineageTag: ed313850-d17b-42f7-8a49-54deae432e91
-
-		annotation PBI_FormatHint = {"currencyCulture":"en-US"}
-
 	measure 'Collection Rate %' =
 			
 			DIVIDE(
@@ -84,9 +78,6 @@ table _Measures
 		lineageTag: 203906d1-ef09-4be9-a1fb-1de2cd72a630
 
 		annotation PBI_FormatHint = {"currencyCulture":"en-US"}
-
-	measure 'Data Last Refreshed' = FORMAT(NOW(), "mmm dd, yyyy hh:mm AM/PM")
-		lineageTag: 7c1e9f4a-2d8b-4c6e-9a3f-5b8d2e1f0a7c
 
 	partition _Measures = m
 		mode: import

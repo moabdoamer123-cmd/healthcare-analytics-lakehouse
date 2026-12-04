@@ -24,11 +24,6 @@ table dim_patients
 		summarizeBy: none
 		sourceColumn: date_of_birth
 
-		variation Variation
-			isDefault
-			relationship: 2b6516d5-8773-4ff2-b971-64a84a440e2d
-			defaultHierarchy: LocalDateTable_4c256c9a-026c-4c52-810b-c38946956b26.'Date Hierarchy'
-
 		annotation SummarizationSetBy = Automatic
 
 	column age
@@ -62,11 +57,6 @@ table dim_patients
 		lineageTag: 1aea4ef8-b850-4e1b-8136-8dbd9fb974c8
 		summarizeBy: none
 		sourceColumn: registration_date
-
-		variation Variation
-			isDefault
-			relationship: 78a1cb42-f664-4265-a6dd-8e915e8ad2b9
-			defaultHierarchy: LocalDateTable_60876d2c-8970-4f9b-9395-a7a87aceeb46.'Date Hierarchy'
 
 		annotation SummarizationSetBy = Automatic
 
