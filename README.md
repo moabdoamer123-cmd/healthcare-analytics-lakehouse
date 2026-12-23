@@ -1,6 +1,6 @@
 # Healthcare Analytics & Lakehouse Platform
 
-An end-to-end, production-grade **Healthcare Operations & Financial Analytics Platform**, built on a Medallion (Bronze → Silver → Gold) Lakehouse architecture. The pipeline extracts operational data from a live PostgreSQL source, enforces automated data quality gates, models a dimensional star schema, and delivers a 3-page executive Power BI report — all orchestrated end-to-end by Apache Airflow.
+An end-to-end, production-grade **Healthcare Operations & Financial Analytics Platform**, built on a Medallion (Bronze → Silver → Gold) Lakehouse architecture. The pipeline seeds a staging copy of operational data from a PostgreSQL source, enforces automated data quality gates, models a dimensional star schema, and delivers a 3-page executive Power BI report — all orchestrated end-to-end by Apache Airflow.
 
 ![Airflow DAG — all tasks succeeding](assets/airflow_dag_success.png)
 
@@ -67,9 +67,8 @@ healthcare-analytics-lakehouse/
 ├── dags/
 │   └── hmd_medallion_etl_pipeline.py     # Airflow DAG definition
 ├── scripts/
-│   ├── 00_test_connections.py            # Ad-hoc connectivity smoke test
 │   ├── lakehouse_io.py                   # Shared Spark/Iceberg wiring + catalog helpers
-│   ├── 01_bronze_ingestion.py            # Neon -> lakehouse.bronze.* (Iceberg, append-only, incremental)
+│   ├── 01_bronze_ingestion.py            # source -> lakehouse.bronze.* (Iceberg, append-only, incremental)
 │   ├── 02_silver_ingestion.py            # DQ Gateway: bronze -> lakehouse.silver.* (MERGE + prune)
 │   ├── 03_gold_transformation.py         # silver -> lakehouse.gold.* star schema (MERGE)
 │   ├── 04_reconciliation_checks.py       # End-to-end key/money reconciliation over Iceberg
@@ -84,7 +83,6 @@ healthcare-analytics-lakehouse/
 │   ├── powerbi_verify_refresh.py        # Inspect refresh history + keep the rotated token chain healthy
 │   ├── powerbi_refresh_schedule.py      # Show / enable / disable the Power BI scheduled refresh
 │   ├── migrations/                       # raw.* watermark column + trigger
-│   └── diagnose_neon.py                  # Neon connectivity diagnostics
 ├── tests/                                # pytest suite (unit + integration markers)
 ├── docs/                                 # Data dictionary + centralized business rules
 ├── reports/                              # Power BI Project (.pbip) — semantic model + report
@@ -99,6 +97,11 @@ healthcare-analytics-lakehouse/
 ## Data Quality & Governance
 
 Every table passes through a central **DQ Gateway** (`apply_dq_gateway`) before it's allowed into Silver. The gateway enforces:
+
+| Rule | Description |
+|---|---|
+| **Uniqueness** | Primary keys must be non-null and unique. Duplicates from re-ingestion are resolved by keeping the latest `_ingested_at` per key. |
+| **Reference Integrity** | Every foreign key (`patient_id`, `doctor_id`, `treatment_id`, ...) must resolve to a real parent row. |
 
 | Rule | Description |
 |---|---|
@@ -153,8 +156,13 @@ Environment variables: `ICEBERG_CATALOG` (default `lakehouse`), `ICEBERG_REST_UR
 | Package | Version | Used by |
 |---|---|---|
 | `pyspark` | `3.5.0` | Iceberg + Spark runtime |
-| `iceberg-spark-runtime-3.5_2.12` | `1.8.1` | Spark extensions + `MERGE INTO` |
-| `iceberg-aws-bundle` | `1.8.1` | `S3FileIO` — the REST catalog reads/writes data files on MinIO |
+| `iceberg-spark-runtime-3.5_2.12` | `1.8.1` | Spark extensions + `MERGE INTO` + `S3FileIO` |
+| `psycopg2-binary` | latest | Direct Neon connections (DAG health checks, bootstrap) |
+| `boto3` | latest | S3 operations (DAG bucket verification) |
+| `botocore` | latest | AWS error handling in DAG |
+| `minio` | latest | MinIO S3 client |
+| `requests` | latest | Power BI REST API |
+| `python-dotenv` | latest | Environment variable loading |
 
 > Static configs (`spark.sql.extensions`, catalog, S3A) must be set on the **builder** — `spark.conf.set()` after `getOrCreate()` does not apply them.
 
@@ -241,7 +249,7 @@ Note on the overlap band: rows whose `updated_at` falls inside the last `BRONZE_
 
 ## Orchestration
 
-The Airflow DAG runs six sequential tasks (executed by Celery workers via Redis), each gating the next on success:
+The Airflow DAG runs seven sequential tasks (executed by Celery workers via Redis), each gating the next on success:
 
 1. **`pre_run_check`** — live connectivity check against Neon, MinIO health endpoint, target bucket, and the Iceberg REST catalog (`/v1/config`)
 2. **`pyspark_extraction`** — Bronze ingestion (`lakehouse.bronze.*`)
@@ -270,7 +278,7 @@ Three interactive pages, built on the Gold star schema — branded header with a
 
 **1. Configure environment**
 
-Create a `.env` file in the repo root (it is git-ignored) with your own credentials — never commit real secrets. No `.env.example` is shipped, so build the file from the variable list below.
+Create a `.env` file in the repo root (it is git-ignored) with your own credentials — never commit real secrets. Copy the template from `.env.example` and fill in your actual values:
 
 Required variables: `NEON_HOST/PORT/DB/USER/PASSWORD`, `MINIO_ENDPOINT/ACCESS_KEY/SECRET_KEY`, `ICEBERG_CATALOG` / `ICEBERG_REST_URI` / `ICEBERG_WAREHOUSE` (defaulted in `docker-compose.yaml` to `lakehouse` / `http://iceberg-rest:8181` / `s3://hmd-lakehouse/warehouse`), `POSTGRES_USER/PASSWORD/DB` (Airflow metadata), `AIRFLOW_ADMIN_USERNAME` / `AIRFLOW_ADMIN_PASSWORD` (the UI account created by `airflow-init` — no default password is shipped, and `docker compose` refuses to start without it), `AIRFLOW_FERNET_KEY` (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`), and optionally `SMTP_*` for Airflow email alerts.
 
@@ -324,7 +332,7 @@ Any mismatch fails the Airflow task immediately, rather than allowing a silently
   - **Verification**: Run `python scripts/verify_billing_variance.py` (requires Docker) to confirm that the zero variance is already present in the Bronze/source layer, not introduced by `scripts/03_gold_transformation.py`.
   - **Recommended Fix**:
     1. Integrate a separate GL Revenue table with real pricing variance (contracts, insurance rebates, discounts).
-    2. Generate synthetic realistic data where `billing` has variance: `billing = cost * uniform(0.7, 0.95) + random(-50, +100)`.
+    2. Generate synthetic realistic data where `billed_amount` has variance: `billed_amount = treatment_cost * uniform(0.7, 0.95) + random(-50, +100)`.
     3. Add a disclaimer in Power BI: "This dataset is used for pipeline demonstration only; gross margin = $0.00 is not realistic for production."
 - **"Capacity Utilization"** is reported as actual doctor workload (appointments, completions, cancellations, no-shows) rather than a percentage against a fixed capacity, since the source data has no explicit daily-capacity target per doctor.
 - **Power BI connectivity**: Power BI Desktop has no native connector for MinIO or generic S3-compatible storage. The Gold layer is therefore written twice — to MinIO (satisfying the lakehouse architecture requirement) and back to Neon Postgres, which is the serving layer Power BI reads through its native PostgreSQL connector. No local file export is produced, so there is no duplicate copy to keep in sync.
