@@ -76,8 +76,8 @@ Layer reminders:
 
 | ID | Rule | Enforced in |
 |---|---|---|
-| **BR-23** | The source clock is `raw.<table>.updated_at` (column + `BEFORE UPDATE` trigger, see `scripts/migrations/`). Bronze asks Neon only for `updated_at > watermark - lookback`, where the lookback (default 300 s) protects rows committed while the read is in flight. | `01_bronze_ingestion.py`, `lakehouse_io.source_query` |
-| **BR-24** | The watermark stored is the maximum value **actually received**, and it is recorded **only after** the Iceberg append succeeded — a failed write never advances it. | `01_bronze_ingestion.py` |
+| **BR-23** | The source change marker is `raw.<table>.updated_at` (column + `BEFORE UPDATE` trigger, see `scripts/migrations/`). Each run captures the source database clock once and extracts `updated_at >= watermark AND updated_at < source clock`; `_source_updated_at` stays in Bronze and rows already present for the same `(_source_updated_at, _row_hash)` are anti-joined. | `01_bronze_ingestion.py`, `lakehouse_io.source_query` |
+| **BR-24** | The run clock captured before the extract is recorded **only after** the Iceberg append succeeded — and also for a quiet table with zero new rows — so a failed write never advances the window and the window never stalls. | `01_bronze_ingestion.py` |
 | **BR-25** | A missing watermark, a source without `updated_at`, or an inspection failure degrades to a full extract instead of failing the run. | `raw_tables_with_watermark` |
 | **BR-26** | Silver reprocesses only the keys touched by the current Bronze run and prunes only those keys, so an unchanged run appends nothing. | `latest_bronze(..., run_id=...)`, `prune_to_keys` |
 | **BR-27** | Every Silver/Gold write is an idempotent `MERGE INTO` on the business key: re-running a DAG run does not duplicate rows. | `lh.upsert_table` |

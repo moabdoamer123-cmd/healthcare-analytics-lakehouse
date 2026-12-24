@@ -46,10 +46,10 @@ def latest_bronze(spark, table_name, pk_col):
 def apply_dq_gateway(df, table_name, pk_col, rules):
     null_pk_cond = F.col(pk_col).isNull()
 
-    window = Window.partitionBy(pk_col).orderBy(
-        F.col("_ingested_at").desc(),
-        F.col("_row_hash").desc(),
-    )
+    order = [F.col("_ingested_at").desc(), F.col("_row_hash").desc()]
+    if "_source_updated_at" in df.columns:      # older Bronze tables do not have it yet
+        order.insert(0, F.col("_source_updated_at").desc_nulls_last())
+    window = Window.partitionBy(pk_col).orderBy(*order)
     df = df.withColumn("_rn", F.row_number().over(window))
     dup_cond = (F.col("_rn") > 1) & F.col(pk_col).isNotNull()
 
