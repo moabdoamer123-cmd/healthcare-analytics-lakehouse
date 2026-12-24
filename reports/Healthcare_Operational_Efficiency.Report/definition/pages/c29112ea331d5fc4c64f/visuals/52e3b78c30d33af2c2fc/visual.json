@@ -26,7 +26,7 @@
                   "Property": "hospital_branch"
                 }
               },
-              "queryRef": "fact_billing_treatments.hospital_branch",
+              "queryRef": "dim_doctors.hospital_branch",
               "nativeQueryRef": "hospital_branch",
               "active": true
             }
