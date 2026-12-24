@@ -63,3 +63,23 @@ def test_new_key_has_no_old_row_to_compare(spark, silver, silver_view):
     new = spark.createDataFrame([("P2", "Sara", "Street 9")], SCHEMA)
 
     assert silver.record_changes(spark, new, "patients", "patient_id", "run-1") == 0
+
+
+def test_rerun_with_identical_business_values_ignores_lineage_changes(
+    spark, silver, silver_view
+):
+    schema = (
+        "patient_id string, first_name string, address string, "
+        "_ingested_at string, _ingestion_run_id string, _source_updated_at string"
+    )
+    spark.createDataFrame(
+        [("P1", "Ahmed", "Street 1", "2026-01-01 00:00:00", "run-1", "2026-01-01 00:00:00")],
+        schema,
+    ).createOrReplaceTempView("silver_patients_view")
+    new = spark.createDataFrame(
+        [("P1", "Ahmed", "Street 1", "2026-01-02 00:00:00", "run-2", "2026-01-02 00:00:00")],
+        schema,
+    )
+
+    assert silver.record_changes(spark, new, "patients", "patient_id", "run-2") == 0
+    assert silver_view == []
