@@ -297,31 +297,45 @@ def main():
         "description", "treatment_date",
     )
 
-    # 4. Dim Date - grain: one row per calendar day
+    # 4. Dim Date - grain: one row per calendar day.
+    # Bounds come from the FULL Silver tables, not the scoped frames: a run
+    # where only patients or doctors changed has no appointment/treatment/
+    # billing rows in scope, and F.sequence(NULL, NULL) throws.
     date_bounds = (
-        df_appointments.select(F.col("appointment_date").alias("d"))
-        .union(df_treatments.select(F.to_date(F.col("treatment_date")).alias("d")))
-        .union(df_billing.select(F.to_date(F.col("bill_date")).alias("d")))
+        spark.table(lh.qualified(lh.SILVER, "appointments"))
+        .select(F.col("appointment_date").alias("d"))
+        .union(
+            spark.table(lh.qualified(lh.SILVER, "treatments"))
+            .select(F.to_date(F.col("treatment_date")).alias("d"))
+        )
+        .union(
+            spark.table(lh.qualified(lh.SILVER, "billing"))
+            .select(F.to_date(F.col("bill_date")).alias("d"))
+        )
         .agg(F.min("d").alias("min_d"), F.max("d").alias("max_d"))
         .collect()[0]
     )
     min_date, max_date = date_bounds["min_d"], date_bounds["max_d"]
 
-    dim_date = (
-        spark.range(1)
-        .select(F.explode(F.sequence(F.lit(min_date), F.lit(max_date))).alias("full_date"))
-        .select(
-            F.col("full_date").alias("date_key"),
-            F.year("full_date").alias("year"),
-            F.quarter("full_date").alias("quarter"),
-            F.month("full_date").alias("month"),
-            F.date_format("full_date", "MMMM").alias("month_name"),
-            F.dayofmonth("full_date").alias("day"),
-            F.dayofweek("full_date").alias("day_of_week"),
-            F.date_format("full_date", "EEEE").alias("day_name"),
-            F.dayofweek("full_date").isin(1, 7).alias("is_weekend"),
+    dim_date = None
+    if min_date is not None and max_date is not None:
+        dim_date = (
+            spark.range(1)
+            .select(F.explode(F.sequence(F.lit(min_date), F.lit(max_date))).alias("full_date"))
+            .select(
+                F.col("full_date").alias("date_key"),
+                F.year("full_date").alias("year"),
+                F.quarter("full_date").alias("quarter"),
+                F.month("full_date").alias("month"),
+                F.date_format("full_date", "MMMM").alias("month_name"),
+                F.dayofmonth("full_date").alias("day"),
+                F.dayofweek("full_date").alias("day_of_week"),
+                F.date_format("full_date", "EEEE").alias("day_name"),
+                F.dayofweek("full_date").isin(1, 7).alias("is_weekend"),
+            )
         )
-    )
+    else:
+        print("   Skipping dim_date: Silver has no appointment, treatment or billing dates")
 
     print("\nBuilding fact DataFrames...")
 
@@ -494,6 +508,7 @@ def main():
         (fact_billing_treatments, "fact_billing_treatments", chg["billing"]),
         (fact_treatment_financials, "fact_treatment_financials", trt_keys),
     ]
+    tables_to_write = [entry for entry in tables_to_write if entry[0] is not None]
 
     print(f"\nWriting {len(tables_to_write)} Gold tables (Iceberg MERGE -> Neon)...")
     # Commits are sequential: every commit goes through the shared REST catalog,
