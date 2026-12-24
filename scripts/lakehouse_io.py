@@ -403,10 +403,14 @@ def append_table(spark, df, namespace, name, partition_by=None, merge_schema=Tru
     return "appended"
 
 
-def upsert_table(spark, df, namespace, name, pk_cols, partition_by=None):
+def upsert_table(spark, df, namespace, name, pk_cols, partition_by=None, delete_scope_df=None):
     """
     Incremental Iceberg write: MERGE INTO on the business key so
     repeated runs are idempotent and only changed rows are rewritten.
+
+    ``delete_scope_df`` (with a ``_key`` column) limits the
+    ``WHEN NOT MATCHED BY SOURCE ... THEN DELETE`` clause to keys this run
+    actually owns; keys outside the scope are untouched.
     """
     if isinstance(pk_cols, str):
         pk_cols = [pk_cols]
@@ -437,16 +441,29 @@ def upsert_table(spark, df, namespace, name, pk_cols, partition_by=None):
     insert_cols = ", ".join(f"`{c}`" for c in df.columns)
     insert_values = ", ".join(f"s.`{c}`" for c in df.columns)
 
+    delete_clause = ""
+    if delete_scope_df is not None:
+        del_view = f"_del_{namespace}_{name}"
+        (delete_scope_df.select(F.col("_key").cast("string"))
+         .distinct().createOrReplaceTempView(del_view))
+        delete_clause = (
+            f"WHEN NOT MATCHED BY SOURCE AND t.`{pk_cols[0]}` IN "
+            f"(SELECT _key FROM {del_view}) THEN DELETE"
+        )
+
     spark.sql(
         f"""
         MERGE INTO {target} t
         USING {view_name} s
         ON {on_clause}
         WHEN MATCHED THEN UPDATE SET {set_clause}
+        {delete_clause}
         WHEN NOT MATCHED THEN INSERT ({insert_cols}) VALUES ({insert_values})
         """
     )
     spark.catalog.dropTempView(view_name)
+    if delete_scope_df is not None:
+        spark.catalog.dropTempView(del_view)
     return "merged (incremental upsert)"
 
 
