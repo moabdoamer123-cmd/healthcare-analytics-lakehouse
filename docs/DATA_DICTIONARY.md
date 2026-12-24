@@ -192,7 +192,7 @@ Four dimensions and five facts. Grain per table is documented in
 |---|---|
 | `patient_id` | Key |
 | `gender` | Analytical attribute |
-| `date_of_birth` | Date (no name, e-mail, phone, address — BR-32) |
+| `birth_year` | Year of birth (full `date_of_birth` stays in Bronze/Silver — BR-32) |
 | `age` | Event-date age |
 | `age_group` | `Pediatric` (<18) / `Adult` (18–59) / `Senior` (60+) |
 | `insurance_provider` | Report filter |
@@ -274,8 +274,8 @@ this layer through the native PostgreSQL connector (`pNeonServer`,
 
 | Class | Columns | Where it may live |
 |---|---|---|
-| Direct identifier | `first_name`, `last_name`, `email`, `contact_number`, `phone_number`, `address`, `insurance_number` | `raw.*`, Bronze, Silver (restricted layers) |
+| Direct identifier | `first_name`, `last_name`, `email`, `contact_number`, `phone_number`, `address`, `insurance_number`, `date_of_birth` (Bronze and Silver only) | `raw.*`, Bronze, Silver (restricted layers) |
 | Pseudonymised | `insurance_number` → SHA-256 | Gold (`dim_patients`, when present) |
 | Redacted | names → `REDACTED`, e-mail → `NULL` | Gold |
 | Key only | `patient_id`, `doctor_id` | Gold, Power BI |
-| Non-identifying | `gender`, `date_of_birth`, `age`, `age_group`, dates, branch, specialization, money | Gold, Power BI |
+| Non-identifying | `gender`, `birth_year`, `age`, `age_group`, dates, branch, specialization, money | Gold, Power BI |

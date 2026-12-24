@@ -95,8 +95,8 @@ Layer reminders:
 
 | ID | Rule | Enforced in |
 |---|---|---|
-| **BR-32** | Raw identifiers stay in Bronze (restricted layer). Analytical Gold carries no names, e-mail, phone, address or insurance number: names are redacted, e-mail is nulled, insurance number is SHA-256 hashed. | `mask_sensitive_data`, `redact_original_pii` |
-| **BR-33** | Age, gender, branch, dates and money remain available for analysis — anonymisation removes identity, not the analytical grain. | `03_gold_transformation.py` |
+| **BR-32** | Raw identifiers stay in Bronze and Silver (restricted layers). Analytical Gold carries no names, e-mail, phone, address or insurance number: names are redacted and e-mail is nulled by `mask_sensitive_data`. `insurance_number` never reaches Gold (it is not selected), so the SHA-256 step is not what protects it. | `mask_sensitive_data` |
+| **BR-33** | Age, gender, birth year, branch, dates and money remain available for analysis — anonymisation removes identity, not the analytical grain. | `03_gold_transformation.py` |
 
 ## 11. Reporting semantics
 

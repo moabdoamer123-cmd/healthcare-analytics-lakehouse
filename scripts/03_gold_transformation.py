@@ -73,27 +73,6 @@ def mask_sensitive_data(df):
     return df
 
 
-def redact_original_pii(df):
-    """
-    STRICT MODE: Complete removal of PII from analytical tables.
-    Only use for tables requiring GDPR/HIPAA compliance.
-    """
-    # Remove all PII fields (keep only ID and aggregate metrics)
-    pii_columns = [
-        'first_name', 'last_name', 'contact_number', 'address',
-        'email', 'phone_number', 'insurance_number'
-    ]
-
-    # Select only non-PII columns + identifiable reference
-    non_pii_columns = [c for c in df.columns if c not in pii_columns]
-
-    # Ensure at least one identifiable column remains
-    if not any('id' in c.lower() or 'name' in c.lower() for c in non_pii_columns):
-        raise ValueError("Table has no identifiable columns remaining after PII removal")
-
-    return df.select(*non_pii_columns)
-
-
 # ==========================================================================
 # Explicit grain and type for every Gold table: dimensions carry descriptive
 # attributes only (no monetary measures), facts carry numeric/event attributes at
@@ -282,9 +261,11 @@ def main():
     # SECURITY: Mask all PII from patient data (HIPAA/GDPR compliant)
     dim_patients = mask_sensitive_data(dim_patients)
 
-    dim_patients = dim_patients.select(
+    # Dates more precise than a year are identifiers, so Gold keeps only the
+    # birth year; the full date_of_birth stays in Bronze and Silver.
+    dim_patients = dim_patients.withColumn("birth_year", F.year("date_of_birth")).select(
         "patient_id", "gender",
-        "date_of_birth", "age", "age_group",
+        "birth_year", "age", "age_group",
         "insurance_provider",  # Hashed insurance number no longer present
         "registration_date",
     )
