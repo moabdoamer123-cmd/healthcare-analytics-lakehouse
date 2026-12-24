@@ -15,8 +15,10 @@ Incremental extraction by source clock:
     * `raw.<table>.updated_at` (timestamp + BEFORE UPDATE trigger) is the
       source-side change marker; see scripts/migrations/.
     * Each run captures the source database clock before reading. The extract
-      window is `updated_at >= watermark AND updated_at < run clock`, so the
-      window advances even when every source row shares one `updated_at`.
+      window is `updated_at >= watermark - lookback AND updated_at < run clock`:
+      it advances even when every source row shares one `updated_at`, and the
+      short overlap catches a transaction that started before the previous
+      clock but committed after the previous read.
     * `_source_updated_at` stays in Bronze, and incoming rows are anti-joined on
       `(_source_updated_at, _row_hash)` so a row already ingested for the same
       version is not appended twice.
@@ -29,6 +31,7 @@ Incremental extraction by source clock:
 
 import os
 import uuid
+from datetime import timedelta
 
 import psycopg2
 from pyspark.sql import functions as F
@@ -44,6 +47,12 @@ NEON_PASSWORD = os.getenv("NEON_PASSWORD")
 # The source schema/table mapping lives in lakehouse_io.SOURCE_MAPPING, so
 # Bronze projects the canonical raw columns out of the Neon tables that exist.
 SCHEMA_NAME = lh.SOURCE_SCHEMA
+
+# Re-read a few minutes before the watermark: the source trigger sets
+# updated_at to transaction start time, so a transaction that began before the
+# last run clock but commits after this table's read would otherwise be missed.
+# The (_source_updated_at, _row_hash) anti-join drops the duplicates for free.
+WATERMARK_LOOKBACK = timedelta(minutes=5)
 
 
 def raw_tables_with_watermark(tables):
@@ -148,8 +157,9 @@ def main():
         relation = lh.SOURCE_MAPPING[table][0]
         last_watermark = lh.read_watermark(spark, table) if table in watermark_tables else None
         if last_watermark is not None:
-            since, until = last_watermark, run_clock
-            mode = f"incremental [{last_watermark} .. {run_clock})"
+            since = last_watermark - WATERMARK_LOOKBACK
+            until = run_clock
+            mode = f"incremental [{since} .. {run_clock})"
         else:
             since, until = None, None
             mode = "full (first run or no updated_at on source)"
