@@ -120,13 +120,6 @@ WATERMARK_COLUMN = "updated_at"
 WATERMARK_ALIAS = "_source_updated_at"
 WATERMARKS_TABLE = "_watermarks"
 
-# A refresh/backfill can commit a row while the extract is already reading, so
-# the next window starts a few minutes *before* the recorded watermark. Re-reading
-# an overlap is free (the append-only Bronze + latest_bronze dedup make it
-# idempotent); missing a row is not. Override with
-# BRONZE_INCREMENTAL_LOOKBACK_SECONDS=0 for a strict `updated_at > watermark`.
-BRONZE_LOOKBACK_SECONDS = int(os.getenv("BRONZE_INCREMENTAL_LOOKBACK_SECONDS", "300"))
-
 
 def _sql_timestamp(value):
     """Render a datetime/ISO string as a timezone-free UTC SQL timestamp."""
@@ -137,13 +130,12 @@ def _sql_timestamp(value):
     return value.strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
-def source_query(table_name, since=None, include_watermark=False):
-    """SELECT yielding the canonical raw columns for one logical source table.
+def source_query(table_name, since=None, until=None, include_watermark=False):
+    """SELECT the canonical raw columns for one logical source table.
 
-    ``since`` turns the extract into an incremental one:
-    ``WHERE updated_at > TIMESTAMP '<since>'``. ``include_watermark`` adds the
-    change marker to the projection as ``_source_updated_at`` so Bronze can
-    record the newest value it actually received.
+    ``since``/``until`` bound the extract to ``updated_at >= since AND updated_at < until``.
+    ``until`` is the source database's clock captured before the run, so the window advances on
+    every run even when every row in the table shares one ``updated_at`` value.
     """
     relation, columns = SOURCE_MAPPING[table_name]
     projection = ", ".join(f'{expr} AS "{col}"' for col, expr in columns.items())
@@ -151,21 +143,27 @@ def source_query(table_name, since=None, include_watermark=False):
         projection = f'{projection}, "{WATERMARK_COLUMN}" AS "{WATERMARK_ALIAS}"'
 
     query = f'SELECT {projection} FROM "{SOURCE_SCHEMA}"."{relation}"'
+    conditions = []
     if since is not None:
-        query += f' WHERE "{WATERMARK_COLUMN}" > TIMESTAMP \'{_sql_timestamp(since)}\''
+        conditions.append(f'"{WATERMARK_COLUMN}" >= TIMESTAMP \'{_sql_timestamp(since)}\'')
+    if until is not None:
+        conditions.append(f'"{WATERMARK_COLUMN}" <  TIMESTAMP \'{_sql_timestamp(until)}\'')
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
     return query
 
 
-def watermark_boundary(last_watermark, lookback_seconds=None):
+def watermark_boundary(last_watermark, lookback_seconds=0):
     """Start of the next extract window, or None for a full extract.
 
     First run (no stored watermark) returns None, which is exactly the safe
     fallback: read the whole table once, then go incremental.
+
+    Deprecated: the extract now uses the explicit ``since``/``until`` window in
+    ``source_query``. Kept for callers that still compute a boundary by hand.
     """
     if last_watermark is None:
         return None
-    if lookback_seconds is None:
-        lookback_seconds = BRONZE_LOOKBACK_SECONDS
     if isinstance(last_watermark, str):
         last_watermark = datetime.fromisoformat(last_watermark)
     if last_watermark.tzinfo is not None:
@@ -375,10 +373,10 @@ def latest_bronze(spark, table_name, pk_col, run_id=None):
             )
             df = df.join(affected, on=pk_col, how="inner")
 
-    window = Window.partitionBy(pk_col).orderBy(
-        F.col("_ingested_at").desc(),
-        F.col("_row_hash").desc(),
-    )
+    order = [F.col("_ingested_at").desc(), F.col("_row_hash").desc()]
+    if "_source_updated_at" in df.columns:      # older Bronze tables do not have it yet
+        order.insert(0, F.col("_source_updated_at").desc_nulls_last())
+    window = Window.partitionBy(pk_col).orderBy(*order)
     return (
         df.withColumn("_rn", F.row_number().over(window))
         .filter(F.col("_rn") == 1)
