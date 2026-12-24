@@ -204,7 +204,7 @@ def publish_to_neon_atomic(df, table_name):
         conn.close()
 
 
-def write_gold_table(df, table_name):
+def write_gold_table(df, table_name, delete_scope_df=None):
     """
     One Gold sink, one write path: the Iceberg table is the system of record,
     Neon is the Power BI serving copy published atomically afterwards.
@@ -217,9 +217,12 @@ def write_gold_table(df, table_name):
     # Gold is written through the same REST catalog as Bronze and Silver
     # (lakehouse.gold.<table>) with MERGE INTO, so re-runs are idempotent and only
     # changed keys are rewritten.
-    iceberg_action = lh.upsert_table(spark, df, lh.GOLD, table_name, pk_col)
+    iceberg_action = lh.upsert_table(
+        spark, df, lh.GOLD, table_name, pk_col, delete_scope_df=delete_scope_df
+    )
 
-    publish_to_neon_atomic(df, table_name)
+    # Publish the whole Gold table, not the delta of this run.
+    publish_to_neon_atomic(spark.table(lh.qualified(lh.GOLD, table_name)), table_name)
 
     print(
         f"   OK {table_name}: {row_count} rows | "
@@ -240,11 +243,31 @@ def main():
     print(f"   Target:    {lh.CATALOG}.{lh.GOLD}.*\n")
 
     print("Reading Silver layer Iceberg tables...")
-    df_patients = spark.table(lh.qualified(lh.SILVER, "patients"))
-    df_doctors = spark.table(lh.qualified(lh.SILVER, "doctors"))
-    df_appointments = spark.table(lh.qualified(lh.SILVER, "appointments"))
-    df_treatments = spark.table(lh.qualified(lh.SILVER, "treatments"))
-    df_billing = spark.table(lh.qualified(lh.SILVER, "billing"))
+    run_id = os.getenv("AIRFLOW_CTX_DAG_RUN_ID")
+    chg = {t: lh.changed_keys(spark, t, run_id) for t in lh.SOURCE_TABLES}
+
+    def scoped(df, pk, keys):
+        if keys is None:
+            return df                                   # first run / manual run: full load
+        return df.join(keys, df[pk] == F.col("_key"), "left_semi")
+
+    df_patients     = scoped(spark.table(lh.qualified(lh.SILVER, "patients")),     "patient_id",     chg["patients"])
+    df_doctors      = scoped(spark.table(lh.qualified(lh.SILVER, "doctors")),      "doctor_id",      chg["doctors"])
+    df_appointments = scoped(spark.table(lh.qualified(lh.SILVER, "appointments")), "appointment_id", chg["appointments"])
+    df_treatments   = scoped(spark.table(lh.qualified(lh.SILVER, "treatments")),   "treatment_id",   chg["treatments"])
+
+    billing_silver = spark.table(lh.qualified(lh.SILVER, "billing"))
+    trt_keys = chg["treatments"]
+    if chg["billing"] is not None:
+        billed_treatments = (
+            billing_silver
+            .join(chg["billing"], billing_silver.treatment_id == F.col("_key"), "left_semi")
+            .select(F.col("treatment_id").alias("_key")).distinct()
+        )
+        trt_keys = (billed_treatments if trt_keys is None
+                    else trt_keys.union(billed_treatments).distinct())
+    # ALL bills of an affected treatment are needed: the allocation divisor is the bill count.
+    df_billing = scoped(billing_silver, "treatment_id", trt_keys)
 
     print("\nBuilding dimension DataFrames...")
 
@@ -506,23 +529,23 @@ def main():
     )
 
     tables_to_write = [
-        (dim_patients, "dim_patients"),
-        (dim_doctors, "dim_doctors"),
-        (dim_treatments, "dim_treatments"),
-        (dim_date, "dim_date"),
-        (fact_appointments, "fact_appointments"),
-        (fact_treatments, "fact_treatments"),
-        (fact_billing, "fact_billing"),
-        (fact_billing_treatments, "fact_billing_treatments"),
-        (fact_treatment_financials, "fact_treatment_financials"),
+        (dim_patients, "dim_patients", chg["patients"]),
+        (dim_doctors, "dim_doctors", chg["doctors"]),
+        (dim_treatments, "dim_treatments", trt_keys),
+        (dim_date, "dim_date", None),
+        (fact_appointments, "fact_appointments", chg["appointments"]),
+        (fact_treatments, "fact_treatments", trt_keys),
+        (fact_billing, "fact_billing", chg["billing"]),
+        (fact_billing_treatments, "fact_billing_treatments", chg["billing"]),
+        (fact_treatment_financials, "fact_treatment_financials", trt_keys),
     ]
 
     print(f"\nWriting {len(tables_to_write)} Gold tables (Iceberg MERGE -> Neon)...")
     # Commits are sequential: every commit goes through the shared REST catalog,
     # whose metadata backend is a single SQLite database, so concurrent commits
     # fail with SQLITE_BUSY / CommitStateUnknownException.
-    for df, table_name in tables_to_write:
-        write_gold_table(df, table_name)
+    for df, table_name, scope in tables_to_write:
+        write_gold_table(df, table_name, delete_scope_df=scope)
 
     print("\n" + "=" * 50)
     print("GOLD LAYER PIPELINE COMPLETED SUCCESSFULLY!")
