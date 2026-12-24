@@ -221,10 +221,10 @@ The pipeline itself relies on the same mechanism: `lh.upsert_table` compares the
 | `fact_appointments` | fact | one row per appointment (`appointment_status`, `is_noshow`, `reason_for_visit`) |
 | `fact_treatments` | fact | one row per treatment event (`treatment_cost`, `treatment_cost_status`, event date) |
 | `fact_billing` | fact | one row per bill (`billed_amount`, `payment_method`, `payment_status`, `is_paid`) |
-| `fact_billing_treatments` | fact | one row per bill — `treatment_cost` is allocated across that treatment's bills, so `SUM()` never double counts a multi-bill treatment |
+| `fact_billing_treatments` | fact | one row per bill (billed money only; treatment cost lives in `fact_treatment_financials`) |
 | `fact_treatment_financials` | fact | one row per treatment with billing pre-aggregated (`total_billed_amount`, `treatment_cost`, `revenue_variance`) |
 
-`revenue_variance = billed_amount - treatment_cost` is calculated directly in the Gold layer and independently re-verified in the reconciliation script. In `fact_billing_treatments` the treatment cost is the per-bill allocated share (`cost / number_of_bills_for_that_treatment`), so a treatment billed twice contributes its cost once, not twice. `fact_treatment_financials` is the corrected-grain financial fact: billing is pre-aggregated to `treatment_id` **before** the join, so revenue, cost and variance aggregations are exact by construction.
+`revenue_variance = total_billed_amount - treatment_cost` is calculated in `fact_treatment_financials` and independently re-verified in the reconciliation script. Money lives only in the fact of its own grain: `fact_billing` and `fact_billing_treatments` carry `billed_amount`, while `fact_treatment_financials` pre-aggregates billing to `treatment_id` **before** the join and carries `treatment_cost` and `revenue_variance`. A bill-grain fact never carries treatment cost.
 
 ### Gold layer as Iceberg tables
 
