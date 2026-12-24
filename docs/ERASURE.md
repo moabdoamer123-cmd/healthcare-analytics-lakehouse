@@ -1,0 +1,53 @@
+# Patient Erasure Runbook
+
+Erasure is a **runbook**, not a DAG task: it is a human-approved procedure run on demand,
+never wired into `dags/hmd_medallion_etl_pipeline.py`. The helper script is
+`scripts/09_erase_patient.py`.
+
+## Why a runbook is needed
+
+- Bronze is append-only, Silver never deletes on its own, and Iceberg snapshots keep every
+  earlier version. A delete in the source database does not reach the lakehouse by itself.
+- The same `patient_id` identifies a patient across Bronze, Silver, quarantine, Gold facts and
+  `dim_patients`. An erasure must remove the identity from all of them.
+
+## The five steps
+
+1. **Source soft delete** — mark or delete the patient in `raw.patients` (the source of truth)
+   and record the request (who, when, ticket/audit reference). Do this first so the next
+   scheduled extract cannot re-ingest the row.
+2. **Bronze rewrite or crypto-shredding** — remove the patient's rows from
+   `lakehouse.bronze.patients` (the script runs `DELETE`), or, where Bronze is encrypted,
+   destroy the patient key so old snapshots become unreadable. Iceberg rewrites the affected
+   data files.
+3. **Silver delete** — delete the patient from `lakehouse.silver.patients` and
+   `lakehouse.silver.quarantine_patients`.
+4. **Gold sentinel member** — delete the row from `lakehouse.gold.dim_patients` and point
+   fact rows at the sentinel `patient_id = '-1'` (`fact_appointments`, `fact_treatments`,
+   `fact_billing`, `fact_billing_treatments`, `fact_treatment_financials`). Facts keep their
+   money and lose the patient identity. Publish the corrected Gold tables to Neon on the next
+   normal run (or re-run the Gold script).
+5. **Expire snapshots** — run
+   `python scripts/07_iceberg_maintenance.py --older-than-days 0` so time travel cannot
+   resurrect the erased row, then confirm the snapshots are gone.
+
+## Running the script
+
+```bash
+python scripts/09_erase_patient.py <patient_id>
+# then
+python scripts/07_iceberg_maintenance.py --older-than-days 0
+```
+
+The script runs with the normal lakehouse environment (`ICEBERG_*`, `MINIO_*`). It prints the
+maintenance command to run next.
+
+## What is irreversible
+
+- **Snapshot expiration is irreversible.** `--older-than-days 0` drops the old snapshots and
+  their data files; time travel (`VERSION AS OF` / `TIMESTAMP AS OF`) can no longer read the
+  erased row, and the earlier versions cannot be recovered from the catalog.
+- **Deleting from Bronze and Silver is destructive.** There is no undo inside the lakehouse;
+  recovery would require a restore of the source data plus a fresh full extract.
+- Check the patient id and the erasure request twice before running step 5. Keep the audit
+  record (not the erased data) for compliance.

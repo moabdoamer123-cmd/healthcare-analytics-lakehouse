@@ -363,3 +363,12 @@ GitHub Actions runs the same command on every push and pull request (`.github/wo
 Bronze and Silver are never published: only Gold tables are written to Neon
 (`publish_to_neon_atomic` is called from the Gold script only). Nothing in this repository
 contains patient data; the dashboard screenshots show branch names, surrogate ids and money only.
+
+### Erasure
+
+Deleting a row in the source does not propagate to Iceberg by itself. Patient erasure is a
+manual runbook ([docs/ERASURE.md](docs/ERASURE.md)), not a DAG task: run
+`python scripts/09_erase_patient.py <patient_id>` to delete the patient from Bronze, Silver
+and `dim_patients`, point fact rows at the `-1` sentinel so money totals survive, then expire
+snapshots with `python scripts/07_iceberg_maintenance.py --older-than-days 0` so time travel
+cannot restore the erased row. Snapshot expiration is irreversible.
