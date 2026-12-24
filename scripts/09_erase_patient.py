@@ -24,6 +24,14 @@ def erase(spark, patient_id, run_id):
                 f"DELETE FROM {lh.qualified(namespace, table)} "
                 f"WHERE patient_id = '{patient_id}'"
             )
+    # `_change_log` stores old and new values of PII columns (first_name,
+    # last_name, email, address, insurance_number) for the patients table.
+    if lh.table_exists(spark, lh.SILVER, "_change_log"):
+        safe_id = patient_id.replace("'", "''")
+        spark.sql(
+            f"DELETE FROM {lh.qualified(lh.SILVER, '_change_log')} "
+            f"WHERE table_name = 'patients' AND key_value = '{safe_id}'"
+        )
     for table in ("fact_appointments", "fact_treatments", "fact_billing",
                   "fact_billing_treatments", "fact_treatment_financials"):
         if lh.table_exists(spark, lh.GOLD, table):

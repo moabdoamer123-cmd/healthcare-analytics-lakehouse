@@ -8,8 +8,9 @@ never wired into `dags/hmd_medallion_etl_pipeline.py`. The helper script is
 
 - Bronze is append-only, Silver never deletes on its own, and Iceberg snapshots keep every
   earlier version. A delete in the source database does not reach the lakehouse by itself.
-- The same `patient_id` identifies a patient across Bronze, Silver, quarantine, Gold facts and
-  `dim_patients`. An erasure must remove the identity from all of them.
+- The same `patient_id` identifies a patient across Bronze, Silver, quarantine,
+  `silver._change_log`, Gold facts and `dim_patients`. An erasure must remove the identity
+  from all of them.
 
 ## The five steps
 
@@ -20,8 +21,11 @@ never wired into `dags/hmd_medallion_etl_pipeline.py`. The helper script is
    `lakehouse.bronze.patients` (the script runs `DELETE`), or, where Bronze is encrypted,
    destroy the patient key so old snapshots become unreadable. Iceberg rewrites the affected
    data files.
-3. **Silver delete** — delete the patient from `lakehouse.silver.patients` and
-   `lakehouse.silver.quarantine_patients`.
+3. **Silver delete** — delete the patient from `lakehouse.silver.patients`,
+   `lakehouse.silver.quarantine_patients` and `lakehouse.silver._change_log`. The change log
+   rows hold the old and new values of `first_name`, `last_name`, `email`, `address` and
+   `insurance_number`, so they are deleted with `table_name = 'patients'` and
+   `key_value = <patient_id>`.
 4. **Gold sentinel member** — delete the row from `lakehouse.gold.dim_patients` and point
    fact rows at the sentinel `patient_id = '-1'` (`fact_appointments`, `fact_treatments`,
    `fact_billing`, `fact_billing_treatments`, `fact_treatment_financials`). Facts keep their
