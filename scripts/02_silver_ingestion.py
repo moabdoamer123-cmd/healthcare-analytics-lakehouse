@@ -211,7 +211,11 @@ def record_changes(spark, valid_df, table_name, pk_col, run_id):
     if not lh.table_exists(spark, lh.SILVER, table_name):
         return 0
     old = spark.table(lh.qualified(lh.SILVER, table_name))
-    cols = [c for c in valid_df.columns if c in old.columns and c != pk_col]
+    # Lineage columns change on every run; they are not business values.
+    cols = [
+        c for c in valid_df.columns
+        if c in old.columns and c != pk_col and not c.startswith("_")
+    ]
     if not cols:
         return 0
 
