@@ -20,13 +20,13 @@
                 "Column": {
                   "Expression": {
                     "SourceRef": {
-                      "Entity": "fact_billing_treatments"
+                      "Entity": "dim_treatments"
                     }
                   },
                   "Property": "treatment_type"
                 }
               },
-              "queryRef": "fact_billing_treatments.treatment_type",
+              "queryRef": "dim_treatments.treatment_type",
               "nativeQueryRef": "treatment_type",
               "active": true
             }
