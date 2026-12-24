@@ -1,6 +1,14 @@
 # Healthcare Analytics & Lakehouse Platform
 
-An end-to-end, production-grade **Healthcare Operations & Financial Analytics Platform**, built on a Medallion (Bronze → Silver → Gold) Lakehouse architecture. The pipeline seeds a staging copy of operational data from a PostgreSQL source, enforces automated data quality gates, models a dimensional star schema, and delivers a 3-page executive Power BI report — all orchestrated end-to-end by Apache Airflow.
+An end-to-end, production-grade **Healthcare Operations & Financial Analytics Platform**, built on a Medallion (Bronze → Silver → Gold) Lakehouse architecture. The pipeline extracts raw operational data from a PostgreSQL source (`raw.*`), enforces automated data quality gates, models a dimensional star schema, and delivers a 3-page executive Power BI report — all orchestrated end-to-end by Apache Airflow.
+
+> **Source provenance (read this first).** This project did not ship with a source OLTP
+> database: the `raw.*` schema in Neon was seeded **once** from the project's own Bronze layer
+> (`scripts/bootstrap_neon_raw_source.py`) so the extract has a stable, raw-shaped upstream
+> instead of reading the Gold serving copy it overwrites. Every guarantee below (watermarking,
+> change tracking, quarantine, reconciliation) is implemented against that schema and works
+> unchanged against a real OLTP source that carries `updated_at`; the schema is the stand-in,
+> not the pipeline.
 
 ![Airflow DAG — all tasks succeeding](assets/airflow_dag_success.png)
 
@@ -17,6 +25,7 @@ An end-to-end, production-grade **Healthcare Operations & Financial Analytics Pl
 - [Power BI Dashboard](#power-bi-dashboard)
 - [Getting Started](#getting-started)
 - [Reconciliation & Data Integrity](#reconciliation--data-integrity)
+- [Tests](#tests)
 - [Known Assumptions & Limitations](#known-assumptions--limitations)
 - [Data Dictionary](docs/DATA_DICTIONARY.md)
 - [Business Rules](docs/BUSINESS_RULES.md)
@@ -91,6 +100,7 @@ healthcare-analytics-lakehouse/
 ├── Dockerfile
 ├── requirements.txt
 ├── pytest.ini
+├── .env.example                          # Committed template with empty values
 ├── .env                                  # Not committed — see Getting Started
 ```
 
@@ -100,12 +110,7 @@ Every table passes through a central **DQ Gateway** (`apply_dq_gateway`) before 
 
 | Rule | Description |
 |---|---|
-| **Uniqueness** | Primary keys must be non-null and unique. Duplicates from re-ingestion are resolved by keeping the latest `_ingested_at` per key. |
-| **Reference Integrity** | Every foreign key (`patient_id`, `doctor_id`, `treatment_id`, ...) must resolve to a real parent row. |
-
-| Rule | Description |
-|---|---|
-| **Uniqueness** | Primary keys must be non-null and unique. Duplicates from re-ingestion are resolved by keeping the latest `_ingested_at` per key. |
+| **Uniqueness** | Primary keys must be non-null and unique. Duplicates from re-ingestion are resolved by keeping the newest `_source_updated_at` / `_ingested_at` per key. |
 | **Date Sanity** | `appointment_date` may not be in the future **unless** `status = 'Scheduled'` — future booked appointments are valid operational records. A `NULL` date, or a future date on a `Completed` / `Cancelled` / `No-Show` row, is quarantined. |
 | **Non-negative Financials** | `billed_amount` and `treatment_cost` must be non-negative. `NULL` or negative values are quarantined. **Zero is valid and intentionally kept**: a `0` treatment cost is flagged `FREE_OR_COVERED`; a `0` bill is flagged `COVERED_BY_INSURANCE` when the row carries an insurance provider, otherwise `ZERO_AMOUNT_NO_INSURANCE`. Zero-value billing is a supported business case, not a data-quality violation. |
 | **Domain Enums** | `payment_status` must be one of `Paid`, `Pending`, `Failed`, `Refunded`. |
@@ -134,7 +139,7 @@ lakehouse (REST catalog, http://iceberg-rest:8181)
 | Silver quarantine | `quarantine_patients` … `quarantine_billing` | append-only history with `_run_id`, `_detected_at`, `_dq_failure_reason` |
 | Gold | 4 dimensions + 5 facts | `MERGE INTO` on each table's business key |
 
-All Spark wiring (catalog, `S3FileIO`, jars, namespaces, MERGE/prune helpers) lives in one module — `scripts/lakehouse_io.py` — and every script builds its session with `lh.build_spark(...)` instead of duplicating configs.
+All Spark wiring (catalog, `S3FileIO`, jars, namespaces, MERGE/prune helpers) lives in one module — `scripts/lakehouse_io.py` — and every Spark script builds its session with `lh.build_spark(...)` instead of duplicating configs.
 
 ### Catalog configuration
 
@@ -156,13 +161,14 @@ Environment variables: `ICEBERG_CATALOG` (default `lakehouse`), `ICEBERG_REST_UR
 | Package | Version | Used by |
 |---|---|---|
 | `pyspark` | `3.5.0` | Iceberg + Spark runtime |
-| `iceberg-spark-runtime-3.5_2.12` | `1.8.1` | Spark extensions + `MERGE INTO` + `S3FileIO` |
 | `psycopg2-binary` | latest | Direct Neon connections (DAG health checks, bootstrap) |
 | `boto3` | latest | S3 operations (DAG bucket verification) |
 | `botocore` | latest | AWS error handling in DAG |
 | `minio` | latest | MinIO S3 client |
 | `requests` | latest | Power BI REST API |
 | `python-dotenv` | latest | Environment variable loading |
+
+The Iceberg and S3 jars are baked into the image by `Dockerfile:22-23` and loaded through `spark.jars`; `requirements.txt` covers the Python packages only.
 
 > Static configs (`spark.sql.extensions`, catalog, S3A) must be set on the **builder** — `spark.conf.set()` after `getOrCreate()` does not apply them.
 
@@ -225,7 +231,7 @@ The pipeline itself relies on the same mechanism: `lh.upsert_table` compares the
 Gold is written to Iceberg (`lakehouse.gold.<table>`) with `MERGE INTO` on each table's business key instead of a full overwrite:
 
 - Gold reads `lakehouse.silver.*` directly — there is **no Parquet mirror** anymore, so only one version of the truth exists;
-- the first run creates the table; later runs upsert only new/changed keys;
+- the first run creates the table; later runs MERGE only the keys this run touched (`silver._changed_keys` for the run id) and DELETE scoped keys that left the valid set;
 - a schema change (for example a column removed from a dimension) triggers a single full reload, then `MERGE INTO` resumes;
 - the Neon serving tables are published by loading `<table>__staging` first and then running `DROP` + `RENAME` in a single transaction, so Power BI never reads a half-written table.
 
@@ -239,13 +245,12 @@ SELECT * FROM lakehouse.gold.fact_treatment_financials.snapshots;
 
 The source tables carry `updated_at timestamptz` (added by `scripts/migrations/001_raw_incremental_watermark.sql`, applied with `python scripts/apply_neon_migrations.py`), so Bronze no longer re-reads the whole source on every run:
 
-- the newest source timestamp per table is stored in `lakehouse.bronze._watermarks` (append-only history, newest row wins);
-- the next run asks Neon only for `WHERE updated_at > watermark - BRONZE_LOOKBACK_SECONDS` (default 300 s, so a row committed while the read is in flight is not skipped);
-- the watermark recorded is the maximum `updated_at` actually received, and only after the Iceberg append succeeded — a failed write never moves it forward;
+- each run reads the source database clock once (`SELECT clock_timestamp() AT TIME ZONE 'UTC'`); with a stored watermark the extract window is `updated_at >= watermark AND updated_at < source clock`, so the window advances even when every source row shares one `updated_at`;
+- `_source_updated_at` stays in Bronze, and incoming rows are anti-joined on `(_source_updated_at, _row_hash)` so a row already ingested in the window is not appended twice;
+- the run clock captured before the extract is recorded in `lakehouse.bronze._watermarks` (append-only history) only after the Iceberg append succeeded — and also for a quiet table with zero new rows — so a failed write never moves it forward and the window never stalls;
 - a table without `updated_at`, an inspection failure, or an empty watermark history falls back to a full extract instead of failing the run;
-- Silver processes only the keys touched by the current Bronze `_ingestion_run_id` (`latest_bronze(..., run_id=...)`) and prunes stale keys only inside that batch, so an unchanged run appends nothing and rewrites nothing.
-
-Note on the overlap band: rows whose `updated_at` falls inside the last `BRONZE_INCREMENTAL_LOOKBACK_SECONDS` before the watermark are read again on purpose (they may have committed during the previous read). The current sample source was backfilled with a single identical `updated_at`, so that band is the whole table; setting `BRONZE_INCREMENTAL_LOOKBACK_SECONDS=0` reduces the next run to `no new rows`, at the cost of that long-transaction protection.
+- Silver processes only the keys touched by the current Bronze `_ingestion_run_id` (`latest_bronze(..., run_id=...)`), prunes stale keys only inside that batch and records the touched keys in `silver._changed_keys`, so an unchanged run appends nothing to Bronze and rewrites nothing;
+- Gold MERGEs only the keys recorded for the run and deletes scoped keys that left the valid set.
 
 ## Orchestration
 
@@ -278,7 +283,7 @@ Three interactive pages, built on the Gold star schema — branded header with a
 
 **1. Configure environment**
 
-Create a `.env` file in the repo root (it is git-ignored) with your own credentials — never commit real secrets. Copy the template from `.env.example` and fill in your actual values:
+Create a `.env` file in the repo root (it is git-ignored) with your own credentials — never commit real secrets. `.env.example` is shipped with empty values; copy the template and fill in your actual values:
 
 Required variables: `NEON_HOST/PORT/DB/USER/PASSWORD`, `MINIO_ENDPOINT/ACCESS_KEY/SECRET_KEY`, `ICEBERG_CATALOG` / `ICEBERG_REST_URI` / `ICEBERG_WAREHOUSE` (defaulted in `docker-compose.yaml` to `lakehouse` / `http://iceberg-rest:8181` / `s3://hmd-lakehouse/warehouse`), `POSTGRES_USER/PASSWORD/DB` (Airflow metadata), `AIRFLOW_ADMIN_USERNAME` / `AIRFLOW_ADMIN_PASSWORD` (the UI account created by `airflow-init` — no default password is shipped, and `docker compose` refuses to start without it), `AIRFLOW_FERNET_KEY` (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`), and optionally `SMTP_*` for Airflow email alerts.
 
@@ -322,6 +327,15 @@ The automated refresh runs as the **dataset owner** using delegated auth (see Ge
 
 Any mismatch fails the Airflow task immediately, rather than allowing a silently incomplete dataset to reach the dashboard.
 
+## Tests
+
+Run the unit suite locally (no MinIO, Neon or Docker needed — local Spark only):
+
+```bash
+pytest -m "not integration"
+```
+
+GitHub Actions runs the same command on every push and pull request (`.github/workflows/ci.yml`). Integration tests are marked `integration` and need the full stack.
 
 ---
 
