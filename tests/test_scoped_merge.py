@@ -1,77 +1,50 @@
-"""Step 6: Gold MERGE deletes only keys inside this run's scope."""
+"""Step 6: Gold MERGE deletes only keys inside this run's scope.
+
+The MERGE is executed for real against a local Spark 3.5 session with Iceberg's
+in-memory catalog, in a separate process so the shared unit-test Spark session
+is untouched and the Iceberg runtime jar only loads there.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
-
-class RecordingCatalog:
-    def __init__(self):
-        self.dropped = []
-
-    def dropTempView(self, name):
-        self.dropped.append(name)
+RUNNER = Path(__file__).with_name("_scoped_merge_spark.py")
 
 
-class RecordingSpark:
-    """Wrap the real Spark session so temp views are real and SQL is captured."""
-
-    def __init__(self, spark):
-        self._spark = spark
-        self.catalog = RecordingCatalog()
-        self.statements = []
-
-    def sql(self, statement):
-        self.statements.append(statement)
-
-    def table(self, *args, **kwargs):
-        return self._spark.table(*args, **kwargs)
-
-
-@pytest.fixture
-def existing_gold(spark, lakehouse_io, monkeypatch):
-    view = "gold_dim_patients_scoped_merge"
-    spark.createDataFrame(
-        [("P1", "Old 1"), ("P2", "Old 2"), ("P3", "Old 3")],
-        ["patient_id", "gender"],
-    ).createOrReplaceTempView(view)
-    monkeypatch.setattr(lakehouse_io, "qualified", lambda namespace, name: view)
-    monkeypatch.setattr(lakehouse_io, "table_exists", lambda s, namespace, name: True)
-    monkeypatch.setattr(
-        lakehouse_io,
-        "table_columns",
-        lambda s, namespace, name: ["patient_id", "gender"],
+@pytest.fixture(scope="module")
+def merge_results():
+    env = os.environ.copy()
+    env["ICEBERG_CATALOG"] = "lakehouse"
+    proc = subprocess.run(
+        [sys.executable, str(RUNNER)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=900,
     )
-    yield view
-    spark.catalog.dropTempView(view)
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    marker = [line for line in proc.stdout.splitlines() if line.startswith("RESULT_JSON:")]
+    assert marker, f"runner produced no result:\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"
+    return json.loads(marker[-1].split("RESULT_JSON:", 1)[1])
 
 
-def test_delete_clause_is_scoped_to_the_changed_keys(spark, lakehouse_io, existing_gold):
-    recording = RecordingSpark(spark)
-    source = spark.createDataFrame([("P1", "New 1")], ["patient_id", "gender"])
-    scope = spark.createDataFrame([("P1",)], ["_key"])
-
-    lakehouse_io.upsert_table(
-        recording, source, lakehouse_io.GOLD, "dim_patients", "patient_id",
-        delete_scope_df=scope,
-    )
-
-    statement = recording.statements[0]
-    assert "WHEN NOT MATCHED BY SOURCE AND t.`patient_id` IN " in statement
-    assert "(SELECT _key FROM _del_gold_dim_patients) THEN DELETE" in statement
-    # P1 is in this run's scope and is matched; P2/P3 are outside the scope so
-    # the scoped delete clause must never be allowed to remove them.
-    scoped_keys = {row["_key"] for row in spark.table("_del_gold_dim_patients").collect()}
-    assert scoped_keys == {"P1"}
+def test_delete_clause_is_scoped_to_the_changed_keys(merge_results):
+    # P1 updated, P2 deleted (in scope, absent from source), P3 inserted,
+    # P4 untouched (outside the scope).
+    assert merge_results["scoped"] == [
+        ["P1", "New 1"],
+        ["P3", "New 3"],
+        ["P4", "Old 4"],
+    ]
 
 
-def test_no_delete_clause_without_a_scope(spark, lakehouse_io, existing_gold):
-    recording = RecordingSpark(spark)
-    source = spark.createDataFrame([("P1", "New 1")], ["patient_id", "gender"])
-
-    lakehouse_io.upsert_table(
-        recording, source, lakehouse_io.GOLD, "dim_patients", "patient_id"
-    )
-
-    statement = recording.statements[0]
-    assert "THEN DELETE" not in statement
-    assert "WHEN NOT MATCHED THEN INSERT" in statement
-
+def test_no_delete_clause_without_a_scope(merge_results):
+    assert merge_results["unscoped"] == [
+        ["P1", "New 1"],
+        ["P2", "Old 2"],
+    ]

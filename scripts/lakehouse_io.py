@@ -408,9 +408,12 @@ def upsert_table(spark, df, namespace, name, pk_cols, partition_by=None, delete_
     Incremental Iceberg write: MERGE INTO on the business key so
     repeated runs are idempotent and only changed rows are rewritten.
 
-    ``delete_scope_df`` (with a ``_key`` column) limits the
-    ``WHEN NOT MATCHED BY SOURCE ... THEN DELETE`` clause to keys this run
-    actually owns; keys outside the scope are untouched.
+    ``delete_scope_df`` (with a ``_key`` column) limits deletes to keys this
+    run actually owns; keys outside the scope are untouched.
+
+    Spark 3.5 rejects subqueries inside MERGE conditions (SPARK-44138), so the
+    stale keys are anti-joined here, added to the source with ``_deleted = true``,
+    and removed with ``WHEN MATCHED AND s._deleted THEN DELETE``.
     """
     if isinstance(pk_cols, str):
         pk_cols = [pk_cols]
@@ -432,6 +435,28 @@ def upsert_table(spark, df, namespace, name, pk_cols, partition_by=None, delete_
         source.writeTo(target).using("iceberg").createOrReplace()
         return "schema rebuilt (full reload once)"
 
+    if delete_scope_df is not None:
+        pk = pk_cols[0]
+        source_keys = (
+            source.select(F.col(f"`{pk}`").cast("string").alias("_key")).distinct()
+        )
+        stale_keys = (
+            delete_scope_df.select(F.col("_key").cast("string").alias("_key"))
+            .distinct()
+            .join(source_keys, "_key", "left_anti")
+        )
+        stale_rows = (
+            spark.table(target).alias("t")
+            .join(
+                stale_keys.alias("k"),
+                F.col(f"t.`{pk}`").cast("string") == F.col("k._key"),
+                "left_semi",
+            )
+            .select(*[F.col(f"t.`{c}`").alias(c) for c in df.columns])
+            .withColumn("_deleted", F.lit(True))
+        )
+        source = source.withColumn("_deleted", F.lit(False)).unionByName(stale_rows)
+
     view_name = f"_src_{namespace}_{name}"
     source.createOrReplaceTempView(view_name)
 
@@ -441,29 +466,24 @@ def upsert_table(spark, df, namespace, name, pk_cols, partition_by=None, delete_
     insert_cols = ", ".join(f"`{c}`" for c in df.columns)
     insert_values = ", ".join(f"s.`{c}`" for c in df.columns)
 
-    delete_clause = ""
     if delete_scope_df is not None:
-        del_view = f"_del_{namespace}_{name}"
-        (delete_scope_df.select(F.col("_key").cast("string"))
-         .distinct().createOrReplaceTempView(del_view))
-        delete_clause = (
-            f"WHEN NOT MATCHED BY SOURCE AND t.`{pk_cols[0]}` IN "
-            f"(SELECT _key FROM {del_view}) THEN DELETE"
+        matched_clause = (
+            "WHEN MATCHED AND s.`_deleted` THEN DELETE\n"
+            f"        WHEN MATCHED AND NOT s.`_deleted` THEN UPDATE SET {set_clause}"
         )
+    else:
+        matched_clause = f"WHEN MATCHED THEN UPDATE SET {set_clause}"
 
     spark.sql(
         f"""
         MERGE INTO {target} t
         USING {view_name} s
         ON {on_clause}
-        WHEN MATCHED THEN UPDATE SET {set_clause}
-        {delete_clause}
+        {matched_clause}
         WHEN NOT MATCHED THEN INSERT ({insert_cols}) VALUES ({insert_values})
         """
     )
     spark.catalog.dropTempView(view_name)
-    if delete_scope_df is not None:
-        spark.catalog.dropTempView(del_view)
     return "merged (incremental upsert)"
 
 
