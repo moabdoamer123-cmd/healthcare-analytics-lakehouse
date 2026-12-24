@@ -138,7 +138,7 @@ GOLD_TABLE_SPECS = {
     "fact_billing_treatments": {
         "pk": "bill_id",
         "kind": "fact",
-        "grain": "one row per bill; treatment cost is allocated once across that treatment's bills",
+        "grain": "one row per bill (billed money only; treatment cost lives in fact_treatment_financials)",
     },
     "fact_treatment_financials": {
         "pk": "treatment_id",
@@ -423,22 +423,15 @@ def main():
         )
     )
 
-    # 8. Fact Billing + Treatments - grain: one row per bill (kept bill-level
-    # because the Power BI pages slice billed money by bill_id / payment_method
-    # / payment_status). The treatment cost is ALLOCATED across that
-    # treatment's bills (cost / number_of_bills), so summing treatment_cost or
-    # revenue_variance never double counts a multi-bill treatment.
+    # 8. Fact Billing + Treatments - grain: one row per bill. It carries billed
+    # money only; treatment cost lives in fact_treatment_financials at
+    # treatment grain, so no allocated cost is stored here.
     fact_billing_treatments = (
         df_billing.alias("bil")
         .join(
             df_treatments.alias("trt"),
             F.col("bil.treatment_id") == F.col("trt.treatment_id"),
             "inner",
-        )
-        .join(
-            billing_by_treatment.alias("bagg"),
-            F.col("bil.treatment_id") == F.col("bagg.treatment_id"),
-            "left",
         )
         .join(
             df_appointments.select(
@@ -448,35 +441,16 @@ def main():
             F.col("trt.appointment_id") == F.col("_appt_id"),
             "left",
         )
-        .join(
-            df_doctors.select(
-                F.col("doctor_id").alias("_doc_id"),
-                F.col("hospital_branch").alias("_doc_branch"),
-            ),
-            F.col("_appt_doctor_id") == F.col("_doc_id"),
-            "left",
-        )
-        .withColumn(
-            # Allocated share of this bill's treatment cost. Deliberately not
-            # rounded, so SUM(treatment_cost) equals the true total exactly.
-            "treatment_cost",
-            F.col("trt.cost")
-            / F.coalesce(F.col("bagg._bill_count"), F.lit(1)).cast(DecimalType(18, 6)),
-        )
         .select(
             F.col("bil.bill_id"),
             F.col("bil.patient_id"),
             F.col("bil.treatment_id"),
             F.col("trt.appointment_id"),
             F.col("_appt_doctor_id").alias("doctor_id"),
-            F.col("_doc_branch").alias("hospital_branch"),
-            F.col("trt.treatment_type"),
             F.to_date(F.col("bil.bill_date")).alias("date_key"),
             F.col("bil.payment_method"),
             F.col("bil.payment_status"),
             F.col("bil.amount").alias("billed_amount"),
-            F.col("treatment_cost"),
-            (F.col("bil.amount") - F.col("treatment_cost")).alias("revenue_variance"),
             (F.col("bil.payment_status") == "Paid").alias("is_paid"),
         )
     )

@@ -4,8 +4,8 @@ table _Measures
 	measure 'Collection Rate %' =
 			
 			DIVIDE(
-			    CALCULATE(SUM(fact_billing_treatments[billed_amount]), fact_billing_treatments[is_paid] = TRUE()),
-			    SUM(fact_billing_treatments[billed_amount]),
+			    CALCULATE(SUM(fact_billing[billed_amount]), fact_billing[is_paid] = TRUE()),
+			    SUM(fact_billing[billed_amount]),
 			    0
 			)
 		formatString: 0.0%;-0.0%;0.0%
@@ -15,7 +15,7 @@ table _Measures
 		formatString: 0
 		lineageTag: 180c8885-56bf-4ad2-8704-4412e3299fb9
 
-	measure 'Total Treatment Cost' = SUM(fact_billing_treatments[treatment_cost])
+	measure 'Total Treatment Cost' = SUM('fact_treatment_financials'[treatment_cost])
 		formatString: \$#,0.00;(\$#,0.00);\$#,0.00
 		lineageTag: 4fc06ec3-6799-44e1-9bc8-928acb52f7a6
 
@@ -36,7 +36,7 @@ table _Measures
 
 	measure 'Total Billed Amount' =
 			
-			SUM ( 'fact_billing_treatments'[billed_amount] )
+			SUM ( 'fact_billing'[billed_amount] )
 		formatString: \$#,0.00;(\$#,0.00);\$#,0.00
 		lineageTag: d39aead5-60da-47fd-8f5e-7cd0e78dde1d
 
@@ -44,7 +44,7 @@ table _Measures
 
 	measure 'Financial Variance' =
 			
-			[Total Billed Amount] - [Total Treatment Cost]
+			SUM('fact_treatment_financials'[revenue_variance])
 		formatString: \$#,0.00;(\$#,0.00);\$#,0.00
 		lineageTag: d219e072-7ca8-4de1-883b-7f8c20f6497c
 
@@ -54,7 +54,7 @@ table _Measures
 			
 			CALCULATE (
 			    [Total Billed Amount],
-			    'fact_billing_treatments'[payment_status] IN { "Pending", "Failed" }
+			    'fact_billing'[payment_status] IN { "Pending", "Failed" }
 			)
 		formatString: \$#,0.00;(\$#,0.00);\$#,0.00
 		lineageTag: 810a495e-34b8-4fb8-82b4-9e724f4df902
@@ -69,11 +69,7 @@ table _Measures
 
 	measure 'Avg Billed per Appointment' =
 			
-			DIVIDE (
-			    SUM ( 'fact_billing_treatments'[billed_amount] ),
-			    COUNT ( 'fact_appointments'[appointment_id] ),
-			    0
-			)
+			DIVIDE ( [Total Billed Amount], CALCULATE ( COUNT ( 'fact_appointments'[appointment_id] ) ), 0 )
 		formatString: \$#,0.00;(\$#,0.00);\$#,0.00
 		lineageTag: 203906d1-ef09-4be9-a1fb-1de2cd72a630
 

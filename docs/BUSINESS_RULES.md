@@ -55,7 +55,7 @@ Layer reminders:
 | **BR-14** | `amount` must be present and non-negative; **zero is valid** and classified `COVERED_BY_INSURANCE` when the row carries an insurance provider, otherwise `ZERO_AMOUNT_NO_INSURANCE`. Zero-value billing is a supported business case and is never dropped or converted to a rejection. | `process_billing` | `invalid_negative_or_null_amount` |
 | **BR-15** | `payment_status` must be one of `Paid`, `Pending`, `Failed`, `Refunded` (`NULL` rejected). | `process_billing` | `invalid_payment_status_enum` |
 | **BR-16** | `revenue_variance = billed_amount - treatment_cost`, computed in Gold and independently re-verified by reconciliation. | `03_gold_transformation.py`, `04_reconciliation_checks.py` | — |
-| **BR-17** | A treatment may have several bills (1:N). Treatment cost is therefore **pre-aggregated to `treatment_id` before any join**; in the bill-grain fact it is allocated once across that treatment's bills (`cost / bill_count`), so `SUM(treatment_cost)` is never multiplied by the number of bills. | `fact_treatment_financials`, `fact_billing_treatments` | — |
+| **BR-17** | Money lives only in the fact of its own grain: `fact_billing` carries `billed_amount`, `fact_treatment_financials` carries `treatment_cost` and `revenue_variance`. A bill-grain fact never carries treatment cost. | `fact_billing`, `fact_billing_treatments`, `fact_treatment_financials` | — |
 | **BR-18** | Monetary measures never live in dimensions: `dim_treatments` holds no cost; money is only in facts. | `GOLD_TABLE_SPECS` | — |
 
 ## 6. Referential integrity

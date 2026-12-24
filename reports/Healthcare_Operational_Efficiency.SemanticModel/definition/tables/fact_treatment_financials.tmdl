@@ -1,0 +1,105 @@
+table fact_treatment_financials
+	lineageTag: 27cfd0e2-f3a4-4b16-a182-49bfc0d1e2f3
+
+	column treatment_id
+		dataType: string
+		lineageTag: 38d0e1f3-a4b5-4c27-9293-5ac0d1e2f3a4
+		summarizeBy: none
+		sourceColumn: treatment_id
+
+		annotation SummarizationSetBy = Automatic
+
+	column appointment_id
+		dataType: string
+		lineageTag: 49e1f2a4-b5c6-4d38-83a4-6bd1e2f3a4b5
+		summarizeBy: none
+		sourceColumn: appointment_id
+
+		annotation SummarizationSetBy = Automatic
+
+	column patient_id
+		dataType: string
+		lineageTag: 5af2a3b5-c6d7-4e49-94b5-7ce2f3a4b5c6
+		summarizeBy: none
+		sourceColumn: patient_id
+
+		annotation SummarizationSetBy = Automatic
+
+	column doctor_id
+		dataType: string
+		lineageTag: 6b03b4c6-d7e8-4f5a-a5c6-8df3a4b5c6d7
+		summarizeBy: none
+		sourceColumn: doctor_id
+
+		annotation SummarizationSetBy = Automatic
+
+	column treatment_type
+		dataType: string
+		lineageTag: 7c14c5d7-e8f9-4a6b-96d7-9e04b5c6d7e8
+		summarizeBy: none
+		sourceColumn: treatment_type
+
+		annotation SummarizationSetBy = Automatic
+
+	column date_key
+		dataType: dateTime
+		formatString: Long Date
+		lineageTag: 8d25d6e8-f9aa-4b7c-87e8-af15c6d7e8f9
+		summarizeBy: none
+		sourceColumn: date_key
+
+		annotation SummarizationSetBy = Automatic
+
+	column bill_count
+		dataType: int64
+		formatString: 0
+		lineageTag: 9e36e7f9-aabb-4c8d-98f9-b026d7e8f9aa
+		summarizeBy: none
+		sourceColumn: bill_count
+
+		annotation SummarizationSetBy = Automatic
+
+	column total_billed_amount
+		dataType: decimal
+		formatString: \$#,0.00;(\$#,0.00);\$#,0.00
+		lineageTag: af47f80a-bbcc-4d9e-a90a-c137e8f9aabb
+		summarizeBy: sum
+		sourceColumn: total_billed_amount
+
+		annotation SummarizationSetBy = Automatic
+
+		annotation PBI_FormatHint = {"currencyCulture":"en-US"}
+
+	column treatment_cost
+		dataType: decimal
+		formatString: \$#,0.00;(\$#,0.00);\$#,0.00
+		lineageTag: b058091b-ccdd-4eaf-9a1b-d248f9aabbcc
+		summarizeBy: sum
+		sourceColumn: treatment_cost
+
+		annotation SummarizationSetBy = Automatic
+
+		annotation PBI_FormatHint = {"currencyCulture":"en-US"}
+
+	column revenue_variance
+		dataType: decimal
+		formatString: \$#,0.00;(\$#,0.00);\$#,0.00
+		lineageTag: c1691a2c-ddee-4fb0-8b2c-e359aabbccdd
+		summarizeBy: sum
+		sourceColumn: revenue_variance
+
+		annotation SummarizationSetBy = Automatic
+
+		annotation PBI_FormatHint = {"currencyCulture":"en-US"}
+
+	partition fact_treatment_financials = m
+		mode: import
+		source =
+				let
+				    Source = PostgreSQL.Database(pNeonServer, pNeonDatabase),
+				    Data = Value.NativeQuery(Source, "SELECT treatment_id, appointment_id, patient_id, doctor_id, treatment_type, date_key, bill_count, total_billed_amount, treatment_cost, revenue_variance FROM public.fact_treatment_financials", null, [EnableFolding=true])
+				in
+				    Data
+
+	annotation PBI_ResultType = Table
+
