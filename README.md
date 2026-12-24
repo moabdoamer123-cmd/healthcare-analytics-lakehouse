@@ -27,6 +27,7 @@ An end-to-end, production-grade **Healthcare Operations & Financial Analytics Pl
 - [Reconciliation & Data Integrity](#reconciliation--data-integrity)
 - [Tests](#tests)
 - [Known Assumptions & Limitations](#known-assumptions--limitations)
+- [Privacy and PII](#privacy-and-pii)
 - [Data Dictionary](docs/DATA_DICTIONARY.md)
 - [Business Rules](docs/BUSINESS_RULES.md)
 
@@ -350,3 +351,15 @@ GitHub Actions runs the same command on every push and pull request (`.github/wo
     3. Add a disclaimer in Power BI: "This dataset is used for pipeline demonstration only; gross margin = $0.00 is not realistic for production."
 - **"Capacity Utilization"** is reported as actual doctor workload (appointments, completions, cancellations, no-shows) rather than a percentage against a fixed capacity, since the source data has no explicit daily-capacity target per doctor.
 - **Power BI connectivity**: Power BI Desktop has no native connector for MinIO or generic S3-compatible storage. The Gold layer is therefore written twice — to MinIO (satisfying the lakehouse architecture requirement) and back to Neon Postgres, which is the serving layer Power BI reads through its native PostgreSQL connector. No local file export is produced, so there is no duplicate copy to keep in sync.
+
+## Privacy and PII
+
+| Layer | Holds | Reachable by |
+|---|---|---|
+| `raw.*` (Neon) | names, contact number, address, e-mail, insurance number | the source connection string |
+| Bronze, Silver (Iceberg) | the same raw PII — the restricted zone | the Iceberg catalog |
+| Gold (Iceberg + Neon `public.*`) | no names, no e-mail, no phone, no address, no insurance number; `birth_year`, not `date_of_birth` | Power BI |
+
+Bronze and Silver are never published: only Gold tables are written to Neon
+(`publish_to_neon_atomic` is called from the Gold script only). Nothing in this repository
+contains patient data; the dashboard screenshots show branch names, surrogate ids and money only.
