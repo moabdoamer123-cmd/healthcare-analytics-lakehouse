@@ -506,3 +506,53 @@ def prune_to_keys(spark, namespace, name, pk_col, keys_df, affected_keys_df=None
 
     after = spark.table(target).count()
     return before - after
+
+
+# ---------------------------------------------------------------------------
+# Change tracking
+# ---------------------------------------------------------------------------
+CHANGED_KEYS = "_changed_keys"
+
+
+def ensure_changed_keys_table(spark, namespace=SILVER):
+    target = qualified(namespace, CHANGED_KEYS)
+    if not spark.catalog.tableExists(target):
+        spark.sql(f"""
+            CREATE TABLE {target} (
+                table_name  STRING,
+                key_value   STRING,
+                run_id      STRING,
+                recorded_at TIMESTAMP
+            ) USING iceberg
+        """)
+    return target
+
+
+def record_changed_keys(spark, table_name, keys_df, pk_col, run_id, namespace=SILVER):
+    """Remember which business keys this run touched, so Gold can scope its MERGE."""
+    ensure_changed_keys_table(spark, namespace)
+    rows = (
+        keys_df.select(F.col(pk_col).cast("string").alias("key_value"))
+        .where(F.col("key_value").isNotNull())
+        .distinct()
+        .withColumn("table_name", F.lit(table_name))
+        .withColumn("run_id", F.lit(run_id))
+        .withColumn("recorded_at", F.current_timestamp())
+    )
+    append_table(spark, rows, namespace, CHANGED_KEYS)
+
+
+def changed_keys(spark, table_name, run_id, namespace=SILVER):
+    """The keys this run touched, or None (meaning: full load)."""
+    if not run_id:
+        return None
+    target = qualified(namespace, CHANGED_KEYS)
+    if not spark.catalog.tableExists(target):
+        return None
+    keys = (
+        spark.table(target)
+        .filter((F.col("run_id") == run_id) & (F.col("table_name") == table_name))
+        .select(F.col("key_value").alias("_key"))
+        .distinct()
+    )
+    return None if keys.limit(1).count() == 0 else keys
