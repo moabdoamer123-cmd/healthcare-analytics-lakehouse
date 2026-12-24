@@ -310,8 +310,10 @@ def trigger_power_bi_refresh():
     refresh_token = _env_file_value("POWERBI_REFRESH_TOKEN") or os.getenv("POWERBI_REFRESH_TOKEN")
 
     if not all([tenant_id, client_id, dataset_id]):
-        print("⚠️ Power BI Credentials not fully configured in .env. Skipping API call for local dry-run.")
-        return
+        raise ValueError(
+            "Power BI refresh is not configured: set POWERBI_TENANT_ID, POWERBI_CLIENT_ID "
+            "and POWERBI_DATASET_ID in .env (see README → Getting Started)."
+        )
 
     _require_guid("POWERBI_TENANT_ID", tenant_id)
     _require_guid("POWERBI_CLIENT_ID", client_id)
