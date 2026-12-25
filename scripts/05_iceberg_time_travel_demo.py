@@ -30,7 +30,7 @@ def show_history(spark, target):
     print(f"\nSnapshot history of {target} (newest first):")
     spark.sql(
         f"""
-        SELECT made_current_at, snapshot_id, parent_id, is_current_ancestor, operation
+        SELECT made_current_at, snapshot_id, parent_id, is_current_ancestor
         FROM {target}.history
         ORDER BY made_current_at DESC
         """
@@ -103,13 +103,28 @@ def main():
     if len(snapshots) < 2:
         print("Only one snapshot exists so far - run the pipeline again to compare two versions.")
     else:
+        # Prefer the newest earlier snapshot whose row count differs from the
+        # current table, so the time-travel read shows changed history.
         previous = snapshots[1]
         previous_count = spark.sql(
             f"SELECT COUNT(*) AS cnt FROM {target} VERSION AS OF {previous}"
         ).collect()[0]["cnt"]
+        for candidate in snapshots[1:]:
+            candidate_count = spark.sql(
+                f"SELECT COUNT(*) AS cnt FROM {target} VERSION AS OF {candidate}"
+            ).collect()[0]["cnt"]
+            previous, previous_count = candidate, candidate_count
+            if candidate_count != current_count:
+                break
         print(f"Snapshot {previous} row count: {previous_count}")
         print(f"Current snapshot row count:   {current_count}")
         print(f"Rows added since then:        {current_count - previous_count}")
+        print(f"\nRows read from snapshot {previous} with VERSION AS OF:")
+        spark.sql(
+            f"SELECT * FROM {target} VERSION AS OF {previous} LIMIT 5"
+        ).show(truncate=False)
+        print("Rows read from the current snapshot:")
+        spark.table(target).limit(5).show(truncate=False)
 
     print("\n" + "=" * 70)
     print("DEMO SUMMARY")
