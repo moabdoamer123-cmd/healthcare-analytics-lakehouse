@@ -39,3 +39,7 @@ Healthcare_Analytics_Lakehouse_-_Code_Review.pdf
 
 # Superseded scripts kept on this machine only
 scripts/archive/
+
+# Agent settings and temporary files
+.claude/
+today.js
