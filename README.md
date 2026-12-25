@@ -94,7 +94,7 @@ healthcare-analytics-lakehouse/
 │   ├── powerbi_refresh_schedule.py      # Show / enable / disable the Power BI scheduled refresh
 │   ├── migrations/                       # raw.* watermark column + trigger
 ├── tests/                                # pytest suite (unit + integration markers)
-├── docs/                                 # Data dictionary + centralized business rules
+├── docs/                                 # Data dictionary, business rules, recorded Iceberg demos
 ├── reports/                              # Power BI Project (.pbip) — semantic model + report
 ├── assets/                               # README screenshots
 ├── docker-compose.yaml
@@ -197,6 +197,9 @@ Other flags: `--target-file-size-bytes` (compaction target, default 128 MiB), `-
 | Snapshot history | `SELECT * FROM lakehouse.silver.appointments.snapshots` / `.history` |
 | Schema evolution | `ALTER TABLE lakehouse.silver.appointments ADD COLUMN ...` |
 
+Recorded demo output: [`docs/demos/iceberg_time_travel_demo.txt`](docs/demos/iceberg_time_travel_demo.txt)
+(6 snapshots, snapshot ids, and a `VERSION AS OF` read returning the older rows).
+
 ### Schema evolution
 
 `scripts/08_iceberg_schema_evolution_demo.py` proves the evolution path on a throwaway table (`lakehouse.silver._schema_evolution_demo`, dropped at the end): it writes two rows, runs `ALTER TABLE ... ADD COLUMN`, promotes `INT` → `BIGINT`, then reads the **pre-change snapshot** (which still has its old schema and rows) next to the current table (which has the new column, `NULL` on the old rows). Both operations are metadata-only — no data rewrite, no snapshot invalidation:
@@ -204,6 +207,10 @@ Other flags: `--target-file-size-bytes` (compaction target, default 128 MiB), `-
 ```bash
 python /opt/airflow/scripts/08_iceberg_schema_evolution_demo.py
 ```
+
+Recorded demo output: [`docs/demos/iceberg_schema_evolution_demo.txt`](docs/demos/iceberg_schema_evolution_demo.txt)
+(before/after `ALTER TABLE ... ADD COLUMN`, the old snapshot still readable with its
+2 rows and old schema).
 
 The pipeline itself relies on the same mechanism: `lh.upsert_table` compares the DataFrame schema with the live table and rebuilds once when a column was added or removed, then resumes `MERGE INTO` on the next run.
 
