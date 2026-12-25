@@ -18,10 +18,10 @@ ref table dim_doctors
 ref table dim_patients
 ref table dim_treatments
 ref table fact_appointments
-ref table fact_billing
 ref table fact_billing_treatments
-ref table fact_treatment_financials
 ref table _Measures
+ref table fact_billing
+ref table fact_treatment_financials
 
 ref cultureInfo en-US
 
