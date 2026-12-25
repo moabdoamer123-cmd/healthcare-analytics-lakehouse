@@ -291,10 +291,12 @@ This fact never carries treatment cost: cost and variance live in
 `public.dim_date`, `public.fact_appointments`, `public.fact_treatments`,
 `public.fact_billing`, `public.fact_billing_treatments`,
 `public.fact_treatment_financials` — same columns and grain as the Gold tables
-above. Published by a stage-then-swap (`<table>__staging` → `DROP` + `RENAME` in
-one transaction), so Power BI never reads a half-written table. Power BI reads
-this layer through the native PostgreSQL connector (`pNeonServer`,
-`pNeonDatabase`).
+above. Later runs publish only the keys the run touched: rows are staged in
+`<table>__staging` and `MERGE`d into the serving table, and touched keys that
+left Gold are deleted. The first run or a schema change uses stage-then-swap
+(`<table>__staging` → `DROP` + `RENAME` in one transaction), so Power BI never
+reads a half-written table. Power BI reads this layer through the native
+PostgreSQL connector (`pNeonServer`, `pNeonDatabase`).
 
 ## 7. PII classification
 

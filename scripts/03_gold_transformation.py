@@ -10,7 +10,9 @@ One catalog for the whole project:
 Gold no longer keeps a Parquet mirror under s3://hmd-lakehouse/gold: every
 reader (reconciliation, validation, ad-hoc queries) reads the Iceberg table, so
 there is only one version of the truth. Neon/Postgres is still the Power BI
-serving copy and is published with the atomic stage-then-swap step.
+serving copy. The first run (or a schema change) uses the atomic
+stage-then-swap; later runs stage only the keys this run touched and MERGE
+them into the serving table.
 
 Design rules:
   * MERGE INTO on the business key instead of a full overwrite;
@@ -147,15 +149,27 @@ def _neon_connect():
 
 
 # ==========================================================================
-# Stage-then-swap publish to Postgres.
-# The DataFrame is loaded into "<table>__staging" first; the final
-# DROP + RENAME runs in ONE transaction, so Power BI reads either the old
-# table or the new one - never a half-written state when the Iceberg write
-# succeeded but the Postgres write failed midway.
+# Publish to the Neon serving layer.
+#
+# First run (table absent) or a schema change: load "<table>__staging" and
+# run DROP + RENAME in ONE transaction, so Power BI never reads a half-written
+# table. Later runs: stage only the keys this run touched, remove scoped keys
+# that left the valid set, and MERGE the staged rows into the serving table.
 # ==========================================================================
-def publish_to_neon_atomic(df, table_name):
-    staging_table = f"{table_name}__staging"
+def _serving_columns(conn, table_name):
+    """Columns of the existing serving table, or [] when the table is absent."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = %s "
+            "ORDER BY ordinal_position",
+            (table_name,),
+        )
+        return [row[0] for row in cur.fetchall()]
 
+
+def _load_staging(df, staging_table):
+    """Load a DataFrame into the staging table through JDBC."""
     conn = _neon_connect()
     try:
         with conn.cursor() as cur:
@@ -170,11 +184,92 @@ def publish_to_neon_atomic(df, table_name):
         .jdbc(NEON_JDBC_URL, staging_table, properties=NEON_WRITE_PROPERTIES)
     )
 
+
+def _serving_row_count(cur, table_name):
+    cur.execute(f'SELECT COUNT(*) FROM "{table_name}"')
+    return int(cur.fetchone()[0])
+
+
+def publish_to_neon_atomic(df, table_name, pk_col=None, stale_keys=None, full_df=None):
+    """Publish this run's Gold rows to the Neon serving table.
+
+    ``df`` holds the rows this run touched (the scoped delta). ``stale_keys``
+    are touched keys that no longer exist in Gold and must be deleted from the
+    serving table. ``full_df`` is the full Iceberg table, used only for the
+    first-run / schema-change stage-then-swap path.
+    """
+    staging_table = f"{table_name}__staging"
+    pk_col = pk_col or GOLD_TABLE_SPECS[table_name]["pk"]
+    stale_keys = list(stale_keys or [])
+
+    conn = _neon_connect()
+    try:
+        serving_columns = _serving_columns(conn, table_name)
+    finally:
+        conn.close()
+
+    if not serving_columns or set(serving_columns) != set(df.columns):
+        # First run (table absent) or schema change: full stage-then-swap.
+        load_df = full_df if full_df is not None else df
+        staged_rows = load_df.count()
+        _load_staging(load_df, staging_table)
+
+        conn = _neon_connect()
+        try:
+            with conn.cursor() as cur:
+                served_before = (
+                    _serving_row_count(cur, table_name) if serving_columns else 0
+                )
+                cur.execute(f'DROP TABLE IF EXISTS "{table_name}"')
+                cur.execute(f'ALTER TABLE "{staging_table}" RENAME TO "{table_name}"')
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return {
+            "mode": "full_swap",
+            "staged_rows": staged_rows,
+            "deleted_rows": 0,
+            "merged_rows": staged_rows,
+            "served_before": served_before,
+            "served_after": staged_rows,
+        }
+
+    # Later runs: stage the delta, delete stale scoped keys, MERGE the delta.
+    staged_rows = df.count()
+    _load_staging(df, staging_table)
+
+    columns = list(df.columns)
+    update_cols = [c for c in columns if c != pk_col]
+    set_clause = ", ".join(f'"{c}" = s."{c}"' for c in update_cols)
+    insert_cols = ", ".join(f'"{c}"' for c in columns)
+    insert_values = ", ".join(f's."{c}"' for c in columns)
+
     conn = _neon_connect()
     try:
         with conn.cursor() as cur:
-            cur.execute(f'DROP TABLE IF EXISTS "{table_name}"')
-            cur.execute(f'ALTER TABLE "{staging_table}" RENAME TO "{table_name}"')
+            served_before = _serving_row_count(cur, table_name)
+            deleted_rows = 0
+            if stale_keys:
+                cur.execute(
+                    f'DELETE FROM "{table_name}" WHERE "{pk_col}"::text = ANY(%s)',
+                    (stale_keys,),
+                )
+                deleted_rows = cur.rowcount
+            cur.execute(
+                f"""
+                MERGE INTO "{table_name}" AS t
+                USING "{staging_table}" AS s
+                ON t."{pk_col}" = s."{pk_col}"
+                WHEN MATCHED THEN UPDATE SET {set_clause}
+                WHEN NOT MATCHED THEN INSERT ({insert_cols}) VALUES ({insert_values})
+                """
+            )
+            merged_rows = cur.rowcount
+            cur.execute(f'DROP TABLE IF EXISTS "{staging_table}"')
+            served_after = _serving_row_count(cur, table_name)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -182,11 +277,20 @@ def publish_to_neon_atomic(df, table_name):
     finally:
         conn.close()
 
+    return {
+        "mode": "incremental_merge",
+        "staged_rows": staged_rows,
+        "deleted_rows": deleted_rows,
+        "merged_rows": merged_rows,
+        "served_before": served_before,
+        "served_after": served_after,
+    }
+
 
 def write_gold_table(df, table_name, delete_scope_df=None):
     """
     One Gold sink, one write path: the Iceberg table is the system of record,
-    Neon is the Power BI serving copy published atomically afterwards.
+    Neon is the Power BI serving copy updated with the same scoped delta.
     """
     pk_col = GOLD_TABLE_SPECS[table_name]["pk"]
 
@@ -200,12 +304,35 @@ def write_gold_table(df, table_name, delete_scope_df=None):
         spark, df, lh.GOLD, table_name, pk_col, delete_scope_df=delete_scope_df
     )
 
-    # Publish the whole Gold table, not the delta of this run.
-    publish_to_neon_atomic(spark.table(lh.qualified(lh.GOLD, table_name)), table_name)
+    # Keys in this run's scope that left Gold (pruned in Silver / quarantine)
+    # must be removed from the serving table as well.
+    stale_keys = []
+    if delete_scope_df is not None:
+        stale_keys = [
+            row["_key"]
+            for row in (
+                delete_scope_df.select(F.col("_key").cast("string").alias("_key"))
+                .distinct()
+                .join(
+                    df.select(F.col(pk_col).cast("string").alias("_key")).distinct(),
+                    "_key",
+                    "left_anti",
+                )
+                .collect()
+            )
+        ]
+
+    full_table = spark.table(lh.qualified(lh.GOLD, table_name))
+    publish_stats = publish_to_neon_atomic(
+        df, table_name, pk_col=pk_col, stale_keys=stale_keys, full_df=full_table
+    )
 
     print(
         f"   OK {table_name}: {row_count} rows | "
-        f"{lh.qualified(lh.GOLD, table_name)}: {iceberg_action} | Neon swapped atomically"
+        f"{lh.qualified(lh.GOLD, table_name)}: {iceberg_action} | "
+        f"Neon {publish_stats['mode']} staged={publish_stats['staged_rows']} "
+        f"deleted={publish_stats['deleted_rows']} merged={publish_stats['merged_rows']} "
+        f"served {publish_stats['served_before']}->{publish_stats['served_after']}"
     )
     df.unpersist()
 
