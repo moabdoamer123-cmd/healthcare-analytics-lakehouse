@@ -55,7 +55,7 @@ Layer reminders:
 | **BR-14** | `amount` must be present and non-negative; **zero is valid** and classified `COVERED_BY_INSURANCE` when the row carries an insurance provider, otherwise `ZERO_AMOUNT_NO_INSURANCE`. Zero-value billing is a supported business case and is never dropped or converted to a rejection. | `process_billing` | `invalid_negative_or_null_amount` |
 | **BR-15** | `payment_status` must be one of `Paid`, `Pending`, `Failed`, `Refunded` (`NULL` rejected). | `process_billing` | `invalid_payment_status_enum` |
 | **BR-16** | `revenue_variance = billed_amount - treatment_cost`, computed in Gold and independently re-verified by reconciliation. | `03_gold_transformation.py`, `04_reconciliation_checks.py` | — |
-| **BR-17** | A treatment may have several bills (1:N). Treatment cost is therefore **pre-aggregated to `treatment_id` before any join**; in the bill-grain fact it is allocated once across that treatment's bills (`cost / bill_count`), so `SUM(treatment_cost)` is never multiplied by the number of bills. | `fact_treatment_financials`, `fact_billing_treatments` | — |
+| **BR-17** | Money lives only in the fact of its own grain: `fact_billing` carries `billed_amount`, `fact_treatment_financials` carries `treatment_cost` and `revenue_variance`. A bill-grain fact never carries treatment cost. | `fact_billing`, `fact_billing_treatments`, `fact_treatment_financials` | — |
 | **BR-18** | Monetary measures never live in dimensions: `dim_treatments` holds no cost; money is only in facts. | `GOLD_TABLE_SPECS` | — |
 
 ## 6. Referential integrity
@@ -76,8 +76,8 @@ Layer reminders:
 
 | ID | Rule | Enforced in |
 |---|---|---|
-| **BR-23** | The source clock is `raw.<table>.updated_at` (column + `BEFORE UPDATE` trigger, see `scripts/migrations/`). Bronze asks Neon only for `updated_at > watermark - lookback`, where the lookback (default 300 s) protects rows committed while the read is in flight. | `01_bronze_ingestion.py`, `lakehouse_io.source_query` |
-| **BR-24** | The watermark stored is the maximum value **actually received**, and it is recorded **only after** the Iceberg append succeeded — a failed write never advances it. | `01_bronze_ingestion.py` |
+| **BR-23** | The source change marker is `raw.<table>.updated_at` (column + `BEFORE UPDATE` trigger, see `scripts/migrations/`). Each run captures the source database clock once and extracts `updated_at >= watermark - 5 minutes AND updated_at < source clock` (the overlap re-read catches transactions that started before the last clock but committed after the read); `_source_updated_at` stays in Bronze and rows already present for the same `(_source_updated_at, _row_hash)` are anti-joined. | `01_bronze_ingestion.py`, `lakehouse_io.source_query` |
+| **BR-24** | The run clock captured before the extract is recorded **only after** the Iceberg append succeeded — and also for a quiet table with zero new rows — so a failed write never advances the window and the window never stalls. | `01_bronze_ingestion.py` |
 | **BR-25** | A missing watermark, a source without `updated_at`, or an inspection failure degrades to a full extract instead of failing the run. | `raw_tables_with_watermark` |
 | **BR-26** | Silver reprocesses only the keys touched by the current Bronze run and prunes only those keys, so an unchanged run appends nothing. | `latest_bronze(..., run_id=...)`, `prune_to_keys` |
 | **BR-27** | Every Silver/Gold write is an idempotent `MERGE INTO` on the business key: re-running a DAG run does not duplicate rows. | `lh.upsert_table` |
@@ -95,8 +95,9 @@ Layer reminders:
 
 | ID | Rule | Enforced in |
 |---|---|---|
-| **BR-32** | Raw identifiers stay in Bronze (restricted layer). Analytical Gold carries no names, e-mail, phone, address or insurance number: names are redacted, e-mail is nulled, insurance number is SHA-256 hashed. | `mask_sensitive_data`, `redact_original_pii` |
-| **BR-33** | Age, gender, branch, dates and money remain available for analysis — anonymisation removes identity, not the analytical grain. | `03_gold_transformation.py` |
+| **BR-32** | Raw identifiers stay in Bronze and Silver (restricted layers). Analytical Gold carries no names, e-mail, phone, address or insurance number: names are redacted and e-mail is nulled by `mask_sensitive_data`. `insurance_number` never reaches Gold (it is not selected), so the SHA-256 step is not what protects it. | `mask_sensitive_data` |
+| **BR-33** | Age, gender, birth year, branch, dates and money remain available for analysis — anonymisation removes identity, not the analytical grain. | `03_gold_transformation.py` |
+| **BR-36** | An erasure request follows the manual runbook `docs/ERASURE.md` (script `scripts/09_erase_patient.py`), not a DAG task: identity is removed from Bronze, Silver (including the patient's rows in `silver._change_log`, which hold old and new PII values) and `dim_patients`, fact rows keep money with `patient_id = '-1'`, and snapshots are expired so time travel cannot restore the row. | `docs/ERASURE.md`, `scripts/09_erase_patient.py` |
 
 ## 11. Reporting semantics
 

@@ -11,14 +11,19 @@ deterministically:
     _source_table        source table name
     _row_hash            xxhash64 of the full source row — a stable tie-breaker
 
-Incremental extraction by watermark:
+Incremental extraction by source clock:
     * `raw.<table>.updated_at` (timestamp + BEFORE UPDATE trigger) is the
       source-side change marker; see scripts/migrations/.
-    * The newest value seen per table is stored in
-      `lakehouse.bronze._watermarks` and the next run asks Neon only for
-      `updated_at > watermark - lookback`.
-    * The stored value is the maximum `_source_updated_at` actually received,
-      not the wall clock, so a row committed during the read cannot be skipped.
+    * Each run captures the source database clock before reading. The extract
+      window is `updated_at >= watermark - lookback AND updated_at < run clock`:
+      it advances even when every source row shares one `updated_at`, and the
+      short overlap catches a transaction that started before the previous
+      clock but committed after the previous read.
+    * `_source_updated_at` stays in Bronze, and incoming rows are anti-joined on
+      `(_source_updated_at, _row_hash)` so a row already ingested for the same
+      version is not appended twice.
+    * The run clock is recorded in `lakehouse.bronze._watermarks` only after the
+      Iceberg append succeeded (also when the window holds zero new rows).
     * Safe fallbacks: no stored watermark (first run), a source table without
       `updated_at`, or a schema-inspection failure all fall back to a full
       extract instead of failing the run.
@@ -26,6 +31,7 @@ Incremental extraction by watermark:
 
 import os
 import uuid
+from datetime import timedelta
 
 import psycopg2
 from pyspark.sql import functions as F
@@ -41,6 +47,12 @@ NEON_PASSWORD = os.getenv("NEON_PASSWORD")
 # The source schema/table mapping lives in lakehouse_io.SOURCE_MAPPING, so
 # Bronze projects the canonical raw columns out of the Neon tables that exist.
 SCHEMA_NAME = lh.SOURCE_SCHEMA
+
+# Re-read a few minutes before the watermark: the source trigger sets
+# updated_at to transaction start time, so a transaction that began before the
+# last run clock but commits after this table's read would otherwise be missed.
+# The (_source_updated_at, _row_hash) anti-join drops the duplicates for free.
+WATERMARK_LOOKBACK = timedelta(minutes=5)
 
 
 def raw_tables_with_watermark(tables):
@@ -76,16 +88,41 @@ def raw_tables_with_watermark(tables):
     return found & set(tables)
 
 
-def extract_mode(table, watermark_tables, last_watermark):
-    """Return (label, since) for one table."""
-    if table not in watermark_tables:
-        return "full (no updated_at on source)", None
-    if last_watermark is None:
-        return "full (first run, watermark initialised)", None
+def existing_versions(spark, table):
+    """The (_source_updated_at, _row_hash) pairs already stored in Bronze, or None."""
+    if not lh.table_exists(spark, lh.BRONZE, table):
+        return None
+    columns = lh.table_columns(spark, lh.BRONZE, table) or []
+    if lh.WATERMARK_ALIAS not in columns or "_row_hash" not in columns:
+        return None
     return (
-        f"incremental (since {last_watermark}, lookback {lh.BRONZE_LOOKBACK_SECONDS}s)",
-        lh.watermark_boundary(last_watermark),
+        spark.table(lh.qualified(lh.BRONZE, table))
+        .select(lh.WATERMARK_ALIAS, "_row_hash")
+        .distinct()
     )
+
+
+def filter_already_ingested(bronze_df, existing):
+    """Drop rows whose version marker and row hash are already in Bronze."""
+    if existing is None:
+        return bronze_df
+    return bronze_df.join(
+        existing, on=[lh.WATERMARK_ALIAS, "_row_hash"], how="left_anti"
+    )
+
+
+def source_clock():
+    """Upper bound of this extract window, from the source database's own clock."""
+    conn = psycopg2.connect(
+        host=NEON_HOST, port=NEON_PORT or 5432, dbname=NEON_DB,
+        user=NEON_USER, password=NEON_PASSWORD, sslmode="require", connect_timeout=30,
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT clock_timestamp() AT TIME ZONE 'UTC'")
+            return cur.fetchone()[0]
+    finally:
+        conn.close()
 
 
 def main():
@@ -110,13 +147,22 @@ def main():
         print(f"   ⚠️  Could not inspect source schema ({e}); falling back to full extract")
         watermark_tables = set()
 
+    run_clock = source_clock()
+    print(f"   Source clock (window upper bound): {run_clock}")
+
     results = {}
     failed_tables = []
 
     for table in lh.SOURCE_TABLES:
         relation = lh.SOURCE_MAPPING[table][0]
         last_watermark = lh.read_watermark(spark, table) if table in watermark_tables else None
-        mode, since = extract_mode(table, watermark_tables, last_watermark)
+        if last_watermark is not None:
+            since = last_watermark - WATERMARK_LOOKBACK
+            until = run_clock
+            mode = f"incremental [{since} .. {run_clock})"
+        else:
+            since, until = None, None
+            mode = "full (first run or no updated_at on source)"
         include_watermark = table in watermark_tables
 
         print(f'📥 Extracting "{SCHEMA_NAME}".{relation} -> bronze.{table} [{mode}]...')
@@ -126,7 +172,7 @@ def main():
                 .option("url", jdbc_url)
                 .option(
                     "dbtable",
-                    f"({lh.source_query(table, since=since, include_watermark=include_watermark)}) AS t",
+                    f"({lh.source_query(table, since=since, until=until, include_watermark=include_watermark)}) AS t",
                 )
                 .option("user", NEON_USER)
                 .option("password", NEON_PASSWORD)
@@ -149,26 +195,20 @@ def main():
             )
 
             if include_watermark:
-                stats = bronze_df.agg(
-                    F.count(F.lit(1)).alias("rows"),
-                    F.max(F.col(lh.WATERMARK_ALIAS)).alias("watermark"),
-                ).collect()[0]
-                row_count = stats["rows"]
-                new_watermark = stats["watermark"]
-                # `_source_updated_at` is ingestion metadata used to advance the
-                # watermark; it is not a Bronze column, so it must be dropped
-                # before the append (otherwise Iceberg rejects the write with
-                # INSERT_COLUMN_ARITY_MISMATCH.TOO_MANY_DATA_COLUMNS).
-                bronze_df = bronze_df.drop(lh.WATERMARK_ALIAS)
-            else:
-                row_count = bronze_df.count()
-                new_watermark = None
+                # `_source_updated_at` is the version marker: it must STAY in Bronze — it is what
+                # makes the next run idempotent and what lets Silver order two versions of a key.
+                bronze_df = filter_already_ingested(
+                    bronze_df, existing_versions(spark, table)
+                )
+            row_count = bronze_df.count()
 
             if row_count == 0:
-                # Nothing changed since the last watermark: no empty append, no
-                # snapshot churn, and the old watermark stays valid.
-                results[table] = "OK (0 new rows, nothing to append)"
-                print(f"✅ {table}: no new rows since the last watermark")
+                # Nothing new in the window: no append, but the watermark still advances,
+                # otherwise the window never moves for a quiet table.
+                if include_watermark:
+                    lh.record_watermark(spark, table, run_clock, run_id)
+                results[table] = "OK (0 new rows)"
+                print(f"✅ {table}: no new rows in [{since} .. {until})")
                 continue
 
             action = lh.append_table(
@@ -184,12 +224,12 @@ def main():
             if include_watermark:
                 # Recorded only after the append succeeded: a failed write must
                 # not advance the watermark and lose rows.
-                lh.record_watermark(spark, table, new_watermark, run_id)
+                lh.record_watermark(spark, table, run_clock, run_id)
 
             results[table] = f"OK ({row_count} rows, {action})"
             print(
                 f"✅ {table}: {row_count} rows -> {lh.qualified(lh.BRONZE, table)} ({action})"
-                + (f" | watermark={new_watermark}" if include_watermark else "")
+                + (f" | run_clock={run_clock}" if include_watermark else "")
             )
 
         except Exception as e:

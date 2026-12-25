@@ -26,3 +26,35 @@ relationship b9352e0b-908a-fdb6-d2bb-11d94499a244
 	fromColumn: fact_billing_treatments.treatment_id
 	toColumn: dim_treatments.treatment_id
 
+relationship 1a2b3c4d-0001-4000-8000-000000000001
+	fromColumn: fact_billing.date_key
+	toColumn: dim_date.date_key
+
+relationship 1a2b3c4d-0002-4000-8000-000000000002
+	fromColumn: fact_billing.patient_id
+	toColumn: dim_patients.patient_id
+
+relationship 1a2b3c4d-0003-4000-8000-000000000003
+	fromColumn: fact_billing.doctor_id
+	toColumn: dim_doctors.doctor_id
+
+relationship 1a2b3c4d-0004-4000-8000-000000000004
+	fromColumn: fact_billing.treatment_id
+	toColumn: dim_treatments.treatment_id
+
+relationship 1a2b3c4d-0005-4000-8000-000000000005
+	fromColumn: fact_treatment_financials.date_key
+	toColumn: dim_date.date_key
+
+relationship 1a2b3c4d-0006-4000-8000-000000000006
+	fromColumn: fact_treatment_financials.patient_id
+	toColumn: dim_patients.patient_id
+
+relationship 1a2b3c4d-0007-4000-8000-000000000007
+	fromColumn: fact_treatment_financials.doctor_id
+	toColumn: dim_doctors.doctor_id
+
+relationship 1a2b3c4d-0008-4000-8000-000000000008
+	fromColumn: fact_treatment_financials.treatment_id
+	toColumn: dim_treatments.treatment_id
+

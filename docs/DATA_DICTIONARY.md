@@ -8,7 +8,7 @@ Column-level reference for every layer. Rule IDs (`BR-nn`) point to
 
 | Convention | Meaning |
 |---|---|
-| Money | `decimal` in Silver (`decimal(10,2)`), `decimal(18,2)` for Gold aggregates / `decimal(18,6)` for the allocated cost share. Never `double`, so sums are exact. |
+| Money | `decimal` in Silver (`decimal(10,2)`), `decimal(18,2)` for Gold aggregates. Never `double`, so sums are exact. |
 | Dates | `date` for calendar days, `timestamp` for event instants; all times UTC. |
 | Keys | Business keys are strings in Bronze/Silver (`patient_id`, `bill_id`, …) and keep that type in Gold. |
 | `_`-prefixed columns | Pipeline metadata (lineage, audit). Never source data, never part of a row fingerprint or a business rule. |
@@ -98,6 +98,7 @@ extract batch is preserved.
 | `_ingestion_run_id` | string | Airflow run id (or `manual-<hex>`); lets Silver scope itself to one batch (BR-26) |
 | `_source_table` | string | Logical table name; lineage and reconciliation |
 | `_row_hash` | long | `xxhash64` over every source column cast to string — a stable fingerprint that breaks ties inside one batch (BR-02) |
+| `_source_updated_at` | timestamp | `raw.<table>.updated_at` version marker, kept in Bronze so replay is idempotent (BR-23); present when the source table has `updated_at` |
 
 ### `lakehouse.bronze._watermarks`
 
@@ -106,16 +107,17 @@ Append-only watermark history (newest row wins).
 | Column | Type | Meaning |
 |---|---|---|
 | `table_name` | string | Source table |
-| `watermark` | timestamp | Maximum `updated_at` actually received in the batch that wrote it |
+| `watermark` | timestamp | Source database clock captured before the extract (upper bound of this window) |
 | `run_id` | string | Run that advanced the watermark |
-| `recorded_at` | timestamp | When it was recorded (only after a successful append, BR-24) |
+| `recorded_at` | timestamp | When it was recorded (only after a successful append, and for a quiet table with zero new rows, BR-24) |
 
 ## 3. Silver — `lakehouse.silver.<table>`
 
 Current valid state, one row per business key, written with `MERGE INTO`.
 Every table keeps its Bronze lineage columns (`_ingested_at`,
-`_ingestion_run_id`, `_source_table`, `_row_hash`); the columns below are the
-source columns plus the derived ones.
+`_ingestion_run_id`, `_source_table`, `_row_hash`; `_source_updated_at` when the
+source table has `updated_at`); the columns below are the source columns plus
+the derived ones.
 
 ### `lakehouse.silver.patients`
 
@@ -167,6 +169,31 @@ source columns plus the derived ones.
 | `bill_date` | timestamp | Event instant |
 | `billing_status` | string | `COVERED_BY_INSURANCE` / `ZERO_AMOUNT_NO_INSURANCE` / `STANDARD_BILL` / `UNKNOWN` |
 
+### `lakehouse.silver._change_log`
+
+Append-only log of rows whose non-key columns changed (one row per changed key per run).
+
+| Column | Type | Meaning |
+|---|---|---|
+| `table_name` | string | Logical source table |
+| `key_value` | string | Business key |
+| `changed_columns` | array<string> | Names of columns whose value changed |
+| `old_values` | string (JSON) | Previous values of the tracked non-key columns |
+| `new_values` | string (JSON) | New values of the tracked non-key columns |
+| `run_id` | string | Run that detected the change |
+| `detected_at` | timestamp | When the change was detected |
+
+### `lakehouse.silver._changed_keys`
+
+Keys touched by a Silver run; Gold reads these to scope its MERGE and DELETE.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `table_name` | string | Logical source table |
+| `key_value` | string | Business key |
+| `run_id` | string | Run that touched the key |
+| `recorded_at` | timestamp | When the key was recorded |
+
 ## 4. Quarantine — `lakehouse.silver.quarantine_<table>`
 
 Append-only rejection history: one table per source table, same columns as the
@@ -192,7 +219,7 @@ Four dimensions and five facts. Grain per table is documented in
 |---|---|
 | `patient_id` | Key |
 | `gender` | Analytical attribute |
-| `date_of_birth` | Date (no name, e-mail, phone, address — BR-32) |
+| `birth_year` | Year of birth (full `date_of_birth` stays in Bronze/Silver — BR-32) |
 | `age` | Event-date age |
 | `age_group` | `Pediatric` (<18) / `Adult` (18–59) / `Senior` (60+) |
 | `insurance_provider` | Report filter |
@@ -231,20 +258,19 @@ dates.
 `payment_method`, `payment_status`, `billed_amount`, `billing_status`,
 `is_paid`.
 
-### `fact_billing_treatments` — one row per bill (bill-grain, cost allocated)
+### `fact_billing_treatments` — one row per bill (billed money only)
 
 | Column | Meaning |
 |---|---|
 | `bill_id` | Key |
 | `patient_id`, `treatment_id`, `appointment_id`, `doctor_id` | Keys |
-| `hospital_branch` | Denormalised for the branch filter |
-| `treatment_type` | Denormalised |
 | `date_key` | Bill date |
 | `payment_method`, `payment_status` | Report filters |
 | `billed_amount` | The bill's own amount |
-| `treatment_cost` | **Allocated share**: `treatment.cost / number_of_bills_for_that_treatment` (decimal(18,6), deliberately unrounded) so `SUM` never double counts (BR-17) |
-| `revenue_variance` | `billed_amount - treatment_cost` |
 | `is_paid` | `payment_status = 'Paid'` |
+
+This fact never carries treatment cost: cost and variance live in
+`fact_treatment_financials` at treatment grain (BR-17).
 
 ### `fact_treatment_financials` — one row per treatment (corrected grain)
 
@@ -274,8 +300,8 @@ this layer through the native PostgreSQL connector (`pNeonServer`,
 
 | Class | Columns | Where it may live |
 |---|---|---|
-| Direct identifier | `first_name`, `last_name`, `email`, `contact_number`, `phone_number`, `address`, `insurance_number` | `raw.*`, Bronze, Silver (restricted layers) |
+| Direct identifier | `first_name`, `last_name`, `email`, `contact_number`, `phone_number`, `address`, `insurance_number`, `date_of_birth` (Bronze and Silver only) | `raw.*`, Bronze, Silver (restricted layers) |
 | Pseudonymised | `insurance_number` → SHA-256 | Gold (`dim_patients`, when present) |
 | Redacted | names → `REDACTED`, e-mail → `NULL` | Gold |
 | Key only | `patient_id`, `doctor_id` | Gold, Power BI |
-| Non-identifying | `gender`, `date_of_birth`, `age`, `age_group`, dates, branch, specialization, money | Gold, Power BI |
+| Non-identifying | `gender`, `birth_year`, `age`, `age_group`, dates, branch, specialization, money | Gold, Power BI |

@@ -173,12 +173,12 @@ def gold_key_difference_check(spark, silver_table, gold_table, silver_key, gold_
 def revenue_variance_sanity_check(spark):
     """
     Verifies the revenue_variance FORMULA itself, not just data completeness:
-    SUM(revenue_variance) must equal SUM(billed_amount) - SUM(treatment_cost)
-    computed independently.
+    SUM(revenue_variance) must equal SUM(total_billed_amount) - SUM(treatment_cost)
+    computed independently on the treatment-grain financial fact.
     """
-    fact = spark.table(lh.qualified(lh.GOLD, "fact_billing_treatments"))
+    fact = spark.table(lh.qualified(lh.GOLD, "fact_treatment_financials"))
     totals = fact.select(
-        F.sum("billed_amount").alias("total_billed"),
+        F.sum("total_billed_amount").alias("total_billed"),
         F.sum("treatment_cost").alias("total_cost"),
         F.sum("revenue_variance").alias("total_variance"),
     ).collect()[0]
@@ -261,6 +261,18 @@ def run_end_to_end_reconciliation():
     print("\n--- Stage 2: Gold structure and formulas ---")
     gold_tables_present_check(spark)
     revenue_variance_sanity_check(spark)
+
+    # the two treatment-grain cost totals must agree
+    check(
+        "Cost parity [fact_treatments == fact_treatment_financials]",
+        abs(_sum_of(spark.table(lh.qualified(lh.GOLD, "fact_treatments")), "treatment_cost")
+            - _sum_of(spark.table(lh.qualified(lh.GOLD, "fact_treatment_financials")), "treatment_cost")) <= 0.01,
+        "treatment cost must be identical at treatment grain",
+    )
+    # the bill-grain fact must not fan out
+    n_bill = lh.row_count(spark, lh.GOLD, "fact_billing")
+    n_bt = lh.row_count(spark, lh.GOLD, "fact_billing_treatments")
+    check("Row parity [fact_billing == fact_billing_treatments]", n_bill == n_bt, f"{n_bill} vs {n_bt}")
 
     print("\n" + "=" * 60)
     if CHECKS_FAILED:

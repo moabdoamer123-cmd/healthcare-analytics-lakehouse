@@ -120,13 +120,6 @@ WATERMARK_COLUMN = "updated_at"
 WATERMARK_ALIAS = "_source_updated_at"
 WATERMARKS_TABLE = "_watermarks"
 
-# A refresh/backfill can commit a row while the extract is already reading, so
-# the next window starts a few minutes *before* the recorded watermark. Re-reading
-# an overlap is free (the append-only Bronze + latest_bronze dedup make it
-# idempotent); missing a row is not. Override with
-# BRONZE_INCREMENTAL_LOOKBACK_SECONDS=0 for a strict `updated_at > watermark`.
-BRONZE_LOOKBACK_SECONDS = int(os.getenv("BRONZE_INCREMENTAL_LOOKBACK_SECONDS", "300"))
-
 
 def _sql_timestamp(value):
     """Render a datetime/ISO string as a timezone-free UTC SQL timestamp."""
@@ -137,13 +130,12 @@ def _sql_timestamp(value):
     return value.strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
-def source_query(table_name, since=None, include_watermark=False):
-    """SELECT yielding the canonical raw columns for one logical source table.
+def source_query(table_name, since=None, until=None, include_watermark=False):
+    """SELECT the canonical raw columns for one logical source table.
 
-    ``since`` turns the extract into an incremental one:
-    ``WHERE updated_at > TIMESTAMP '<since>'``. ``include_watermark`` adds the
-    change marker to the projection as ``_source_updated_at`` so Bronze can
-    record the newest value it actually received.
+    ``since``/``until`` bound the extract to ``updated_at >= since AND updated_at < until``.
+    ``until`` is the source database's clock captured before the run, so the window advances on
+    every run even when every row in the table shares one ``updated_at`` value.
     """
     relation, columns = SOURCE_MAPPING[table_name]
     projection = ", ".join(f'{expr} AS "{col}"' for col, expr in columns.items())
@@ -151,21 +143,27 @@ def source_query(table_name, since=None, include_watermark=False):
         projection = f'{projection}, "{WATERMARK_COLUMN}" AS "{WATERMARK_ALIAS}"'
 
     query = f'SELECT {projection} FROM "{SOURCE_SCHEMA}"."{relation}"'
+    conditions = []
     if since is not None:
-        query += f' WHERE "{WATERMARK_COLUMN}" > TIMESTAMP \'{_sql_timestamp(since)}\''
+        conditions.append(f'"{WATERMARK_COLUMN}" >= TIMESTAMP \'{_sql_timestamp(since)}\'')
+    if until is not None:
+        conditions.append(f'"{WATERMARK_COLUMN}" <  TIMESTAMP \'{_sql_timestamp(until)}\'')
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
     return query
 
 
-def watermark_boundary(last_watermark, lookback_seconds=None):
+def watermark_boundary(last_watermark, lookback_seconds=0):
     """Start of the next extract window, or None for a full extract.
 
     First run (no stored watermark) returns None, which is exactly the safe
     fallback: read the whole table once, then go incremental.
+
+    Deprecated: the extract now uses the explicit ``since``/``until`` window in
+    ``source_query``. Kept for callers that still compute a boundary by hand.
     """
     if last_watermark is None:
         return None
-    if lookback_seconds is None:
-        lookback_seconds = BRONZE_LOOKBACK_SECONDS
     if isinstance(last_watermark, str):
         last_watermark = datetime.fromisoformat(last_watermark)
     if last_watermark.tzinfo is not None:
@@ -375,10 +373,10 @@ def latest_bronze(spark, table_name, pk_col, run_id=None):
             )
             df = df.join(affected, on=pk_col, how="inner")
 
-    window = Window.partitionBy(pk_col).orderBy(
-        F.col("_ingested_at").desc(),
-        F.col("_row_hash").desc(),
-    )
+    order = [F.col("_ingested_at").desc(), F.col("_row_hash").desc()]
+    if "_source_updated_at" in df.columns:      # older Bronze tables do not have it yet
+        order.insert(0, F.col("_source_updated_at").desc_nulls_last())
+    window = Window.partitionBy(pk_col).orderBy(*order)
     return (
         df.withColumn("_rn", F.row_number().over(window))
         .filter(F.col("_rn") == 1)
@@ -405,10 +403,17 @@ def append_table(spark, df, namespace, name, partition_by=None, merge_schema=Tru
     return "appended"
 
 
-def upsert_table(spark, df, namespace, name, pk_cols, partition_by=None):
+def upsert_table(spark, df, namespace, name, pk_cols, partition_by=None, delete_scope_df=None):
     """
     Incremental Iceberg write: MERGE INTO on the business key so
     repeated runs are idempotent and only changed rows are rewritten.
+
+    ``delete_scope_df`` (with a ``_key`` column) limits deletes to keys this
+    run actually owns; keys outside the scope are untouched.
+
+    Spark 3.5 rejects subqueries inside MERGE conditions (SPARK-44138), so the
+    stale keys are anti-joined here, added to the source with ``_deleted = true``,
+    and removed with ``WHEN MATCHED AND s._deleted THEN DELETE``.
     """
     if isinstance(pk_cols, str):
         pk_cols = [pk_cols]
@@ -430,6 +435,28 @@ def upsert_table(spark, df, namespace, name, pk_cols, partition_by=None):
         source.writeTo(target).using("iceberg").createOrReplace()
         return "schema rebuilt (full reload once)"
 
+    if delete_scope_df is not None:
+        pk = pk_cols[0]
+        source_keys = (
+            source.select(F.col(f"`{pk}`").cast("string").alias("_key")).distinct()
+        )
+        stale_keys = (
+            delete_scope_df.select(F.col("_key").cast("string").alias("_key"))
+            .distinct()
+            .join(source_keys, "_key", "left_anti")
+        )
+        stale_rows = (
+            spark.table(target).alias("t")
+            .join(
+                stale_keys.alias("k"),
+                F.col(f"t.`{pk}`").cast("string") == F.col("k._key"),
+                "left_semi",
+            )
+            .select(*[F.col(f"t.`{c}`").alias(c) for c in df.columns])
+            .withColumn("_deleted", F.lit(True))
+        )
+        source = source.withColumn("_deleted", F.lit(False)).unionByName(stale_rows)
+
     view_name = f"_src_{namespace}_{name}"
     source.createOrReplaceTempView(view_name)
 
@@ -439,12 +466,20 @@ def upsert_table(spark, df, namespace, name, pk_cols, partition_by=None):
     insert_cols = ", ".join(f"`{c}`" for c in df.columns)
     insert_values = ", ".join(f"s.`{c}`" for c in df.columns)
 
+    if delete_scope_df is not None:
+        matched_clause = (
+            "WHEN MATCHED AND s.`_deleted` THEN DELETE\n"
+            f"        WHEN MATCHED AND NOT s.`_deleted` THEN UPDATE SET {set_clause}"
+        )
+    else:
+        matched_clause = f"WHEN MATCHED THEN UPDATE SET {set_clause}"
+
     spark.sql(
         f"""
         MERGE INTO {target} t
         USING {view_name} s
         ON {on_clause}
-        WHEN MATCHED THEN UPDATE SET {set_clause}
+        {matched_clause}
         WHEN NOT MATCHED THEN INSERT ({insert_cols}) VALUES ({insert_values})
         """
     )
@@ -508,3 +543,53 @@ def prune_to_keys(spark, namespace, name, pk_col, keys_df, affected_keys_df=None
 
     after = spark.table(target).count()
     return before - after
+
+
+# ---------------------------------------------------------------------------
+# Change tracking
+# ---------------------------------------------------------------------------
+CHANGED_KEYS = "_changed_keys"
+
+
+def ensure_changed_keys_table(spark, namespace=SILVER):
+    target = qualified(namespace, CHANGED_KEYS)
+    if not spark.catalog.tableExists(target):
+        spark.sql(f"""
+            CREATE TABLE {target} (
+                table_name  STRING,
+                key_value   STRING,
+                run_id      STRING,
+                recorded_at TIMESTAMP
+            ) USING iceberg
+        """)
+    return target
+
+
+def record_changed_keys(spark, table_name, keys_df, pk_col, run_id, namespace=SILVER):
+    """Remember which business keys this run touched, so Gold can scope its MERGE."""
+    ensure_changed_keys_table(spark, namespace)
+    rows = (
+        keys_df.select(F.col(pk_col).cast("string").alias("key_value"))
+        .where(F.col("key_value").isNotNull())
+        .distinct()
+        .withColumn("table_name", F.lit(table_name))
+        .withColumn("run_id", F.lit(run_id))
+        .withColumn("recorded_at", F.current_timestamp())
+    )
+    append_table(spark, rows, namespace, CHANGED_KEYS)
+
+
+def changed_keys(spark, table_name, run_id, namespace=SILVER):
+    """The keys this run touched, or None (meaning: full load)."""
+    if not run_id:
+        return None
+    target = qualified(namespace, CHANGED_KEYS)
+    if not spark.catalog.tableExists(target):
+        return None
+    keys = (
+        spark.table(target)
+        .filter((F.col("run_id") == run_id) & (F.col("table_name") == table_name))
+        .select(F.col("key_value").alias("_key"))
+        .distinct()
+    )
+    return None if keys.limit(1).count() == 0 else keys

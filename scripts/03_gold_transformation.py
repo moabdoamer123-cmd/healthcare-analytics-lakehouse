@@ -73,27 +73,6 @@ def mask_sensitive_data(df):
     return df
 
 
-def redact_original_pii(df):
-    """
-    STRICT MODE: Complete removal of PII from analytical tables.
-    Only use for tables requiring GDPR/HIPAA compliance.
-    """
-    # Remove all PII fields (keep only ID and aggregate metrics)
-    pii_columns = [
-        'first_name', 'last_name', 'contact_number', 'address',
-        'email', 'phone_number', 'insurance_number'
-    ]
-
-    # Select only non-PII columns + identifiable reference
-    non_pii_columns = [c for c in df.columns if c not in pii_columns]
-
-    # Ensure at least one identifiable column remains
-    if not any('id' in c.lower() or 'name' in c.lower() for c in non_pii_columns):
-        raise ValueError("Table has no identifiable columns remaining after PII removal")
-
-    return df.select(*non_pii_columns)
-
-
 # ==========================================================================
 # Explicit grain and type for every Gold table: dimensions carry descriptive
 # attributes only (no monetary measures), facts carry numeric/event attributes at
@@ -138,7 +117,7 @@ GOLD_TABLE_SPECS = {
     "fact_billing_treatments": {
         "pk": "bill_id",
         "kind": "fact",
-        "grain": "one row per bill; treatment cost is allocated once across that treatment's bills",
+        "grain": "one row per bill (billed money only; treatment cost lives in fact_treatment_financials)",
     },
     "fact_treatment_financials": {
         "pk": "treatment_id",
@@ -204,7 +183,7 @@ def publish_to_neon_atomic(df, table_name):
         conn.close()
 
 
-def write_gold_table(df, table_name):
+def write_gold_table(df, table_name, delete_scope_df=None):
     """
     One Gold sink, one write path: the Iceberg table is the system of record,
     Neon is the Power BI serving copy published atomically afterwards.
@@ -217,9 +196,12 @@ def write_gold_table(df, table_name):
     # Gold is written through the same REST catalog as Bronze and Silver
     # (lakehouse.gold.<table>) with MERGE INTO, so re-runs are idempotent and only
     # changed keys are rewritten.
-    iceberg_action = lh.upsert_table(spark, df, lh.GOLD, table_name, pk_col)
+    iceberg_action = lh.upsert_table(
+        spark, df, lh.GOLD, table_name, pk_col, delete_scope_df=delete_scope_df
+    )
 
-    publish_to_neon_atomic(df, table_name)
+    # Publish the whole Gold table, not the delta of this run.
+    publish_to_neon_atomic(spark.table(lh.qualified(lh.GOLD, table_name)), table_name)
 
     print(
         f"   OK {table_name}: {row_count} rows | "
@@ -240,11 +222,31 @@ def main():
     print(f"   Target:    {lh.CATALOG}.{lh.GOLD}.*\n")
 
     print("Reading Silver layer Iceberg tables...")
-    df_patients = spark.table(lh.qualified(lh.SILVER, "patients"))
-    df_doctors = spark.table(lh.qualified(lh.SILVER, "doctors"))
-    df_appointments = spark.table(lh.qualified(lh.SILVER, "appointments"))
-    df_treatments = spark.table(lh.qualified(lh.SILVER, "treatments"))
-    df_billing = spark.table(lh.qualified(lh.SILVER, "billing"))
+    run_id = os.getenv("AIRFLOW_CTX_DAG_RUN_ID")
+    chg = {t: lh.changed_keys(spark, t, run_id) for t in lh.SOURCE_TABLES}
+
+    def scoped(df, pk, keys):
+        if keys is None:
+            return df                                   # first run / manual run: full load
+        return df.join(keys, df[pk] == F.col("_key"), "left_semi")
+
+    df_patients     = scoped(spark.table(lh.qualified(lh.SILVER, "patients")),     "patient_id",     chg["patients"])
+    df_doctors      = scoped(spark.table(lh.qualified(lh.SILVER, "doctors")),      "doctor_id",      chg["doctors"])
+    df_appointments = scoped(spark.table(lh.qualified(lh.SILVER, "appointments")), "appointment_id", chg["appointments"])
+    df_treatments   = scoped(spark.table(lh.qualified(lh.SILVER, "treatments")),   "treatment_id",   chg["treatments"])
+
+    billing_silver = spark.table(lh.qualified(lh.SILVER, "billing"))
+    trt_keys = chg["treatments"]
+    if chg["billing"] is not None:
+        billed_treatments = (
+            billing_silver
+            .join(chg["billing"], billing_silver.treatment_id == F.col("_key"), "left_semi")
+            .select(F.col("treatment_id").alias("_key")).distinct()
+        )
+        trt_keys = (billed_treatments if trt_keys is None
+                    else trt_keys.union(billed_treatments).distinct())
+    # ALL bills of an affected treatment are needed: the allocation divisor is the bill count.
+    df_billing = scoped(billing_silver, "treatment_id", trt_keys)
 
     print("\nBuilding dimension DataFrames...")
 
@@ -259,9 +261,11 @@ def main():
     # SECURITY: Mask all PII from patient data (HIPAA/GDPR compliant)
     dim_patients = mask_sensitive_data(dim_patients)
 
-    dim_patients = dim_patients.select(
+    # Dates more precise than a year are identifiers, so Gold keeps only the
+    # birth year; the full date_of_birth stays in Bronze and Silver.
+    dim_patients = dim_patients.withColumn("birth_year", F.year("date_of_birth")).select(
         "patient_id", "gender",
-        "date_of_birth", "age", "age_group",
+        "birth_year", "age", "age_group",
         "insurance_provider",  # Hashed insurance number no longer present
         "registration_date",
     )
@@ -293,31 +297,45 @@ def main():
         "description", "treatment_date",
     )
 
-    # 4. Dim Date - grain: one row per calendar day
+    # 4. Dim Date - grain: one row per calendar day.
+    # Bounds come from the FULL Silver tables, not the scoped frames: a run
+    # where only patients or doctors changed has no appointment/treatment/
+    # billing rows in scope, and F.sequence(NULL, NULL) throws.
     date_bounds = (
-        df_appointments.select(F.col("appointment_date").alias("d"))
-        .union(df_treatments.select(F.to_date(F.col("treatment_date")).alias("d")))
-        .union(df_billing.select(F.to_date(F.col("bill_date")).alias("d")))
+        spark.table(lh.qualified(lh.SILVER, "appointments"))
+        .select(F.col("appointment_date").alias("d"))
+        .union(
+            spark.table(lh.qualified(lh.SILVER, "treatments"))
+            .select(F.to_date(F.col("treatment_date")).alias("d"))
+        )
+        .union(
+            spark.table(lh.qualified(lh.SILVER, "billing"))
+            .select(F.to_date(F.col("bill_date")).alias("d"))
+        )
         .agg(F.min("d").alias("min_d"), F.max("d").alias("max_d"))
         .collect()[0]
     )
     min_date, max_date = date_bounds["min_d"], date_bounds["max_d"]
 
-    dim_date = (
-        spark.range(1)
-        .select(F.explode(F.sequence(F.lit(min_date), F.lit(max_date))).alias("full_date"))
-        .select(
-            F.col("full_date").alias("date_key"),
-            F.year("full_date").alias("year"),
-            F.quarter("full_date").alias("quarter"),
-            F.month("full_date").alias("month"),
-            F.date_format("full_date", "MMMM").alias("month_name"),
-            F.dayofmonth("full_date").alias("day"),
-            F.dayofweek("full_date").alias("day_of_week"),
-            F.date_format("full_date", "EEEE").alias("day_name"),
-            F.dayofweek("full_date").isin(1, 7).alias("is_weekend"),
+    dim_date = None
+    if min_date is not None and max_date is not None:
+        dim_date = (
+            spark.range(1)
+            .select(F.explode(F.sequence(F.lit(min_date), F.lit(max_date))).alias("full_date"))
+            .select(
+                F.col("full_date").alias("date_key"),
+                F.year("full_date").alias("year"),
+                F.quarter("full_date").alias("quarter"),
+                F.month("full_date").alias("month"),
+                F.date_format("full_date", "MMMM").alias("month_name"),
+                F.dayofmonth("full_date").alias("day"),
+                F.dayofweek("full_date").alias("day_of_week"),
+                F.date_format("full_date", "EEEE").alias("day_name"),
+                F.dayofweek("full_date").isin(1, 7).alias("is_weekend"),
+            )
         )
-    )
+    else:
+        print("   Skipping dim_date: Silver has no appointment, treatment or billing dates")
 
     print("\nBuilding fact DataFrames...")
 
@@ -400,22 +418,15 @@ def main():
         )
     )
 
-    # 8. Fact Billing + Treatments - grain: one row per bill (kept bill-level
-    # because the Power BI pages slice billed money by bill_id / payment_method
-    # / payment_status). The treatment cost is ALLOCATED across that
-    # treatment's bills (cost / number_of_bills), so summing treatment_cost or
-    # revenue_variance never double counts a multi-bill treatment.
+    # 8. Fact Billing + Treatments - grain: one row per bill. It carries billed
+    # money only; treatment cost lives in fact_treatment_financials at
+    # treatment grain, so no allocated cost is stored here.
     fact_billing_treatments = (
         df_billing.alias("bil")
         .join(
             df_treatments.alias("trt"),
             F.col("bil.treatment_id") == F.col("trt.treatment_id"),
             "inner",
-        )
-        .join(
-            billing_by_treatment.alias("bagg"),
-            F.col("bil.treatment_id") == F.col("bagg.treatment_id"),
-            "left",
         )
         .join(
             df_appointments.select(
@@ -425,35 +436,16 @@ def main():
             F.col("trt.appointment_id") == F.col("_appt_id"),
             "left",
         )
-        .join(
-            df_doctors.select(
-                F.col("doctor_id").alias("_doc_id"),
-                F.col("hospital_branch").alias("_doc_branch"),
-            ),
-            F.col("_appt_doctor_id") == F.col("_doc_id"),
-            "left",
-        )
-        .withColumn(
-            # Allocated share of this bill's treatment cost. Deliberately not
-            # rounded, so SUM(treatment_cost) equals the true total exactly.
-            "treatment_cost",
-            F.col("trt.cost")
-            / F.coalesce(F.col("bagg._bill_count"), F.lit(1)).cast(DecimalType(18, 6)),
-        )
         .select(
             F.col("bil.bill_id"),
             F.col("bil.patient_id"),
             F.col("bil.treatment_id"),
             F.col("trt.appointment_id"),
             F.col("_appt_doctor_id").alias("doctor_id"),
-            F.col("_doc_branch").alias("hospital_branch"),
-            F.col("trt.treatment_type"),
             F.to_date(F.col("bil.bill_date")).alias("date_key"),
             F.col("bil.payment_method"),
             F.col("bil.payment_status"),
             F.col("bil.amount").alias("billed_amount"),
-            F.col("treatment_cost"),
-            (F.col("bil.amount") - F.col("treatment_cost")).alias("revenue_variance"),
             (F.col("bil.payment_status") == "Paid").alias("is_paid"),
         )
     )
@@ -506,23 +498,24 @@ def main():
     )
 
     tables_to_write = [
-        (dim_patients, "dim_patients"),
-        (dim_doctors, "dim_doctors"),
-        (dim_treatments, "dim_treatments"),
-        (dim_date, "dim_date"),
-        (fact_appointments, "fact_appointments"),
-        (fact_treatments, "fact_treatments"),
-        (fact_billing, "fact_billing"),
-        (fact_billing_treatments, "fact_billing_treatments"),
-        (fact_treatment_financials, "fact_treatment_financials"),
+        (dim_patients, "dim_patients", chg["patients"]),
+        (dim_doctors, "dim_doctors", chg["doctors"]),
+        (dim_treatments, "dim_treatments", trt_keys),
+        (dim_date, "dim_date", None),
+        (fact_appointments, "fact_appointments", chg["appointments"]),
+        (fact_treatments, "fact_treatments", trt_keys),
+        (fact_billing, "fact_billing", chg["billing"]),
+        (fact_billing_treatments, "fact_billing_treatments", chg["billing"]),
+        (fact_treatment_financials, "fact_treatment_financials", trt_keys),
     ]
+    tables_to_write = [entry for entry in tables_to_write if entry[0] is not None]
 
     print(f"\nWriting {len(tables_to_write)} Gold tables (Iceberg MERGE -> Neon)...")
     # Commits are sequential: every commit goes through the shared REST catalog,
     # whose metadata backend is a single SQLite database, so concurrent commits
     # fail with SQLITE_BUSY / CommitStateUnknownException.
-    for df, table_name in tables_to_write:
-        write_gold_table(df, table_name)
+    for df, table_name, scope in tables_to_write:
+        write_gold_table(df, table_name, delete_scope_df=scope)
 
     print("\n" + "=" * 50)
     print("GOLD LAYER PIPELINE COMPLETED SUCCESSFULLY!")
