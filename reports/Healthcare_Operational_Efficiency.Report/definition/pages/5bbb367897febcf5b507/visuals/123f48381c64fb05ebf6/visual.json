@@ -20,21 +20,6 @@
                 "Column": {
                   "Expression": {
                     "SourceRef": {
-                      "Entity": "fact_appointments"
-                    }
-                  },
-                  "Property": "reason_for_visit"
-                }
-              },
-              "queryRef": "fact_appointments.reason_for_visit",
-              "nativeQueryRef": "reason_for_visit",
-              "active": true
-            },
-            {
-              "field": {
-                "Column": {
-                  "Expression": {
-                    "SourceRef": {
                       "Entity": "dim_patients"
                     }
                   },
@@ -43,7 +28,7 @@
               },
               "queryRef": "dim_patients.age_group",
               "nativeQueryRef": "age_group",
-              "active": false
+              "active": true
             },
             {
               "field": {
@@ -265,7 +250,7 @@
             "text": {
               "expr": {
                 "Literal": {
-                  "Value": "'Visit Reasons grouped by Age Group & Gender'"
+                  "Value": "'Appointments grouped by Age Group & Gender'"
                 }
               }
             },

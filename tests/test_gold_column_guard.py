@@ -142,6 +142,20 @@ def test_measures_and_calculated_columns_are_ignored(dag):
     )
 
 
+def test_dropped_free_text_column_is_reported(dag):
+    # Step 4a: fact_appointments.reason_for_visit is dropped from Gold and the
+    # semantic model. If a model still asks for it, the guard names it.
+    tmdl = _tmdl("fact_appointments", ["appointment_id", "reason_for_visit"])
+
+    with pytest.raises(ValueError) as exc_info:
+        dag._validate_gold_columns(
+            tmdl_texts={"fact_appointments": tmdl},
+            column_mapping={"fact_appointments": {"appointment_id"}},
+        )
+
+    assert "fact_appointments.reason_for_visit" in str(exc_info.value)
+
+
 def test_unreadable_model_files_fail_loudly(dag, tmp_path):
     with pytest.raises(RuntimeError) as exc_info:
         dag._validate_gold_columns(reports_dir=str(tmp_path))

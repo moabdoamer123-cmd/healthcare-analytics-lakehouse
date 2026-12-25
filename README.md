@@ -226,7 +226,7 @@ The pipeline itself relies on the same mechanism: `lh.upsert_table` compares the
 | `dim_doctors` | dimension | one row per doctor (`specialization`, `hospital_branch`, `experience_level`) |
 | `dim_treatments` | dimension | one row per treatment — descriptive only (**no `cost`**; treatment money lives in the facts) |
 | `dim_date` | dimension | one row per calendar day |
-| `fact_appointments` | fact | one row per appointment (`appointment_status`, `is_noshow`, `reason_for_visit`) |
+| `fact_appointments` | fact | one row per appointment (`appointment_status`, `is_noshow`) |
 | `fact_treatments` | fact | one row per treatment event (`treatment_cost`, `treatment_cost_status`, event date) |
 | `fact_billing` | fact | one row per bill (`billed_amount`, `payment_method`, `payment_status`, `is_paid`) |
 | `fact_billing_treatments` | fact | one row per bill (billed money only; treatment cost lives in `fact_treatment_financials`) |
@@ -370,6 +370,20 @@ GitHub Actions runs the same command on every push and pull request (`.github/wo
 Bronze and Silver are never published: only Gold tables are written to Neon
 (`publish_to_neon_atomic` is called from the Gold script only). Nothing in this repository
 contains patient data; the dashboard screenshots show branch names, surrogate ids and money only.
+
+### Access separation
+
+Access separation is enforced at the credential level, not inside this repository: one Neon
+credential (`NEON_USER`) can read both `raw.*` (with PII) and `public.*` (serving), and one
+MinIO / Iceberg REST credential can read every layer (`bronze`, `silver`, `gold`) and the
+quarantine tables. The repo does not implement per-layer database roles, per-layer storage
+credentials or a separate Power BI serving login.
+
+Real separation would need a restricted Neon role for the serving layer with `USAGE` and
+`SELECT` on `public.*` only (no access to the `raw` schema) and a separate Power BI login;
+separate MinIO access keys and Iceberg REST catalog authorization per layer, so the serving
+path cannot read `raw.*`, Bronze, Silver or quarantine. Until those roles exist, do not treat
+the layers as isolated.
 
 ### Erasure
 
