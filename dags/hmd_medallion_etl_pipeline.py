@@ -295,6 +295,185 @@ def _persist_refresh_token(token):
         return False
 
 
+POWERBI_POLL_INTERVAL = 30  # seconds between status polls
+POWERBI_MAX_WAIT = 20 * 60  # 20 minutes before giving up
+
+
+def _refresh_request_id(response):
+    """Request id returned by the refresh call (Location header or request header)."""
+    headers = getattr(response, "headers", None) or {}
+    for name in ("Location", "location"):
+        location = headers.get(name)
+        if location:
+            tail = str(location).rstrip("/").rsplit("/", 1)[-1]
+            if tail:
+                return tail
+    for name in ("x-ms-request-id", "RequestId", "requestId"):
+        value = headers.get(name)
+        if value:
+            return value
+    try:
+        payload = response.json()
+    except (ValueError, AttributeError):
+        return None
+    if isinstance(payload, dict):
+        return payload.get("requestId") or payload.get("id")
+    return None
+
+
+def _history_entries(payload):
+    if isinstance(payload, dict):
+        return payload.get("value") or []
+    return payload or []
+
+
+def _refresh_phase(entry):
+    """Map Power BI status + extendedStatus to completed / failed / running.
+
+    Power BI often reports status='Unknown' while a refresh is still active,
+    with the real progress in extendedStatus. Unknown means still running.
+    """
+    status = entry.get("status") or "Unknown"
+    extended = entry.get("extendedStatus") or ""
+    if status in ("Failed", "Cancelled", "Disabled"):
+        return "failed"
+    if status == "Completed" or extended == "Completed":
+        return "completed"
+    if extended in ("Failed", "Cancelled"):
+        return "failed"
+    return "running"
+
+
+def _find_refresh_entry(entries, request_id):
+    if request_id:
+        for entry in entries:
+            if entry.get("requestId") == request_id:
+                return entry
+        return None
+    if not entries:
+        return None
+    return max(entries, key=lambda entry: entry.get("startTime") or "")
+
+
+def _running_refresh_request_id(http, refresh_url, headers, log=print):
+    """Request id of the refresh that Power BI says is already executing."""
+    try:
+        response = http.get(refresh_url, headers=headers, params={"$top": 50}, timeout=30)
+        if response.status_code != 200:
+            return None
+        entries = _history_entries(response.json())
+    except Exception as exc:
+        log(f"      ⚠️ Could not read refresh history for the running refresh: {type(exc).__name__}")
+        return None
+    running = [e for e in entries if _refresh_phase(e) == "running"]
+    if not running:
+        return None
+    latest = max(running, key=lambda entry: entry.get("startTime") or "")
+    return latest.get("requestId")
+
+
+def _wait_for_power_bi_refresh(
+    http,
+    refresh_url,
+    headers,
+    request_id,
+    max_wait=POWERBI_MAX_WAIT,
+    poll_interval=POWERBI_POLL_INTERVAL,
+    sleep=time.sleep,
+    monotonic=time.monotonic,
+    log=print,
+):
+    """Poll the refresh until Completed/Failed, treating Unknown as running."""
+    deadline = monotonic() + max_wait
+    attempt = 0
+
+    while True:
+        attempt += 1
+        sleep(poll_interval)
+        status_response = http.get(refresh_url, headers=headers, timeout=30)
+        if status_response.status_code != 200:
+            raise Exception(
+                f"❌ Power BI refresh status check failed: HTTP {status_response.status_code} — "
+                f"{_pbi_error(status_response)}"
+            )
+        entries = _history_entries(status_response.json())
+        entry = _find_refresh_entry(entries, request_id)
+
+        if entry is None:
+            status = "Unknown"
+            extended = "not in history yet"
+        else:
+            status = entry.get("status") or "Unknown"
+            extended = entry.get("extendedStatus") or "None"
+            if request_id is None and entry.get("requestId"):
+                request_id = entry.get("requestId")
+
+        elapsed = max(0, int(max_wait - max(0, deadline - monotonic())))
+        log(
+            f"      ⏳ Power BI refresh status={status} extendedStatus={extended} "
+            f"requestId={request_id or 'unknown'} (attempt {attempt}, elapsed {elapsed}s/{max_wait}s)"
+        )
+
+        if entry is not None:
+            phase = _refresh_phase(entry)
+            if phase == "completed":
+                end_time = entry.get("endTime") or entry.get("finishTime") or "unknown"
+                duration_ms = entry.get("durationInMs") or entry.get("frameDurationInMs")
+                if duration_ms is not None:
+                    seconds = f"{float(duration_ms) / 1000:.1f}s"
+                else:
+                    seconds = "unknown duration"
+                log(f"      ✅ Power BI refresh COMPLETED in {seconds} (finished {end_time})")
+                return True
+            if phase == "failed":
+                raise Exception(f"Power BI refresh FAILED: {_refresh_failure_detail(entry)}")
+
+        if monotonic() >= deadline:
+            raise Exception(
+                f"Power BI refresh timed out after {max_wait}s "
+                f"(last status={status}, extendedStatus={extended}, requestId={request_id or 'unknown'})"
+            )
+
+
+def _request_and_wait_power_bi_refresh(
+    http,
+    refresh_url,
+    headers,
+    max_wait=POWERBI_MAX_WAIT,
+    poll_interval=POWERBI_POLL_INTERVAL,
+    sleep=time.sleep,
+    monotonic=time.monotonic,
+    log=print,
+):
+    """Start one refresh, or poll the one already running, then wait for it."""
+    refresh_res = http.post(refresh_url, headers=headers, timeout=30)
+    if refresh_res.status_code in (200, 202):
+        request_id = _refresh_request_id(refresh_res)
+        log(f"      ✅ Power BI refresh triggered via API (requestId={request_id or 'not returned'})")
+    else:
+        error = _pbi_error(refresh_res)
+        if refresh_res.status_code == 400 and "another refresh request is already executing" in error.lower():
+            log("      ⚠️ A Power BI refresh is already executing; polling it instead of starting another")
+            request_id = _running_refresh_request_id(http, refresh_url, headers, log=log)
+            log(f"      ↪️ Adopted in-progress requestId={request_id or 'not reported yet'}")
+        else:
+            raise Exception(
+                f"❌ Power BI refresh request rejected: HTTP {refresh_res.status_code} — {error}"
+            )
+
+    return _wait_for_power_bi_refresh(
+        http,
+        refresh_url,
+        headers,
+        request_id,
+        max_wait=max_wait,
+        poll_interval=poll_interval,
+        sleep=sleep,
+        monotonic=monotonic,
+        log=log,
+    )
+
+
 def trigger_power_bi_refresh():
     """Trigger the semantic model refresh as the user and poll until it finishes."""
     print("🚀 Initiating Power BI Semantic Model Refresh (delegated user auth)...")
@@ -310,8 +489,10 @@ def trigger_power_bi_refresh():
     refresh_token = _env_file_value("POWERBI_REFRESH_TOKEN") or os.getenv("POWERBI_REFRESH_TOKEN")
 
     if not all([tenant_id, client_id, dataset_id]):
-        print("⚠️ Power BI Credentials not fully configured in .env. Skipping API call for local dry-run.")
-        return
+        raise ValueError(
+            "Power BI refresh is not configured: set POWERBI_TENANT_ID, POWERBI_CLIENT_ID "
+            "and POWERBI_DATASET_ID in .env (see README → Getting Started)."
+        )
 
     _require_guid("POWERBI_TENANT_ID", tenant_id)
     _require_guid("POWERBI_CLIENT_ID", client_id)
@@ -334,68 +515,10 @@ def trigger_power_bi_refresh():
     print(f"      📍 Target: {target} / dataset {dataset_id}")
 
     headers = {"Authorization": f"Bearer {access_token}"}
-    refresh_res = requests.post(refresh_url, headers=headers, timeout=30)
-    if refresh_res.status_code not in (200, 202):
-        raise Exception(
-            f"❌ Power BI refresh request rejected: HTTP {refresh_res.status_code} — "
-            f"{_pbi_error(refresh_res)}"
-        )
-    print("      ✅ Power BI refresh triggered via API")
 
-    # Step 3: Poll refresh status until completed or failed
-    max_retries = 60  # 5 minutes timeout (30 sec * 60)
-    retry_interval = 5  # seconds
-
-    for attempt in range(1, max_retries + 1):
-        time.sleep(retry_interval)
-        status_response = requests.get(refresh_url, headers=headers, timeout=30)
-        if status_response.status_code != 200:
-            raise Exception(
-                f"❌ Power BI refresh status check failed: HTTP {status_response.status_code} — "
-                f"{_pbi_error(status_response)}"
-            )
-        payload = status_response.json()
-
-        # The refresh-history endpoint returns {"value": [...]}; a bare list is
-        # accepted too.
-        if isinstance(payload, dict):
-            history = payload.get("value") or []
-        else:
-            history = payload or []
-
-        if not history:
-            print(f"      ⏳ No refresh history yet (attempt {attempt}/{max_retries}, sleeping {retry_interval}s)")
-            continue
-
-        # The API does not guarantee an order, so pick the newest entry by
-        # startTime (ISO-8601 UTC sorts lexicographically) instead of trusting
-        # the array position — the last element may be the oldest refresh.
-        latest = max(history, key=lambda entry: entry.get("startTime") or "")
-        status = latest.get("status", "Unknown")
-
-        if status == "Completed":
-            # The refresh-history endpoint uses endTime; frameDurationInMs only
-            # appears on some tenants, so fall back to the timestamps.
-            end_time = latest.get("endTime") or latest.get("finishTime") or "unknown"
-            duration_ms = latest.get("durationInMs") or latest.get("frameDurationInMs")
-            if duration_ms is not None:
-                seconds = f"{float(duration_ms) / 1000:.1f}s"
-            else:
-                seconds = "unknown duration"
-            print(f"      ✅ Power BI refresh COMPLETED in {seconds} (finished {end_time})")
-            return True
-        elif status == "Failed":
-            # The reason is nested in serviceExceptionJson as
-            # {errorCode, errorDescription}.
-            raise Exception(
-                f"Power BI refresh FAILED: {_refresh_failure_detail(latest)}"
-            )
-        else:
-            # In-progress statuses: Queued, NotStarted, Running, New
-            print(f"      ⏳ Refresh in {status} (attempt {attempt}/{max_retries}, sleeping {retry_interval}s)")
-
-    # If we exit the loop, we reached max retries without completion
-    raise Exception(f"Power BI refresh timed out after {max_retries} retries ({max_retries * retry_interval}s)")
+    # Start the refresh (or adopt one already running) and poll for up to
+    # 20 minutes, every 30 seconds, logging the state on each poll.
+    return _request_and_wait_power_bi_refresh(requests, refresh_url, headers)
 
 
 
@@ -453,6 +576,190 @@ with DAG(
         bash_command="python /opt/airflow/scripts/07_iceberg_maintenance.py",
     )
 
+    def _parse_tmdl_columns(tmdl_text):
+        """Return the real data column names defined in one table .tmdl file.
+
+        Measures (`measure ...`) and calculated columns (`column 'Name' = ...`)
+        are not data columns and are ignored. Parsing stops at the partition
+        section because the M query below it can mention column names too.
+        """
+        columns = set()
+        for raw_line in tmdl_text.splitlines():
+            line = raw_line.strip()
+            if line.startswith("partition "):
+                break
+            if not line.startswith("column "):
+                continue
+            spec = line[len("column "):].strip()
+            if not spec or "=" in spec:
+                continue
+            if spec.startswith("'") and spec.endswith("'"):
+                spec = spec[1:-1]
+            columns.add(spec)
+        return columns
+
+    def _read_model_columns(reports_dir):
+        """Read semantic model data columns from the mounted .tmdl files.
+
+        Fails loudly when the model files cannot be read. Skipping the check or
+        falling back to a hardcoded list would hide the drift this guard exists
+        to catch.
+        """
+        tables_dir = (
+            Path(reports_dir)
+            / "Healthcare_Operational_Efficiency.SemanticModel"
+            / "definition"
+            / "tables"
+        )
+        if not tables_dir.is_dir():
+            raise RuntimeError(
+                f"Cannot read semantic model TMDL directory {tables_dir}: "
+                "directory does not exist. Check that ./reports is mounted at "
+                "/opt/airflow/reports in docker-compose.yaml."
+            )
+        model_files = sorted(
+            path for path in tables_dir.glob("*.tmdl") if not path.stem.startswith("_")
+        )
+        if not model_files:
+            raise RuntimeError(
+                f"Cannot read semantic model TMDL files in {tables_dir}: "
+                "no table .tmdl files found. Check that ./reports is mounted at "
+                "/opt/airflow/reports in docker-compose.yaml."
+            )
+        expected = {}
+        for path in model_files:
+            try:
+                tmdl_text = path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Cannot read semantic model file {path}: {exc}"
+                ) from exc
+            columns = _parse_tmdl_columns(tmdl_text)
+            if not columns:
+                raise RuntimeError(
+                    f"Semantic model file {path} defines no data columns; "
+                    "refusing to continue with an empty expectation."
+                )
+            expected[path.stem] = columns
+        return expected
+
+    def _fetch_gold_columns(table_names):
+        """Column names currently present in Neon public.<table> for each table."""
+        neon_host = os.getenv("NEON_HOST")
+        neon_port = os.getenv("NEON_PORT", "5432")
+        neon_db = os.getenv("NEON_DB")
+        neon_user = os.getenv("NEON_USER")
+        neon_password = os.getenv("NEON_PASSWORD")
+        required = {
+            "NEON_HOST": neon_host,
+            "NEON_DB": neon_db,
+            "NEON_USER": neon_user,
+            "NEON_PASSWORD": neon_password,
+        }
+        missing_env = [name for name, value in required.items() if not value]
+        if missing_env:
+            raise RuntimeError(
+                "Cannot validate the Gold schema against the semantic model: "
+                f"missing environment variables {', '.join(missing_env)}."
+            )
+        conn = psycopg2.connect(
+            host=neon_host,
+            port=neon_port,
+            dbname=neon_db,
+            user=neon_user,
+            password=neon_password,
+            sslmode="require",
+            connect_timeout=30,
+        )
+        try:
+            with conn.cursor() as cursor:
+                actual = {}
+                for table in table_names:
+                    cursor.execute(
+                        """
+                        SELECT column_name
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND table_name = %s
+                        ORDER BY ordinal_position
+                        """,
+                        (table,),
+                    )
+                    actual[table] = {row[0] for row in cursor.fetchall()}
+        finally:
+            conn.close()
+        return actual
+
+    def _validate_gold_columns(
+        tmdl_texts=None,
+        column_mapping=None,
+        reports_dir="/opt/airflow/reports",
+    ):
+        """Verify the Power BI semantic model columns exist in the Gold tables.
+
+        Reads the model definitions from the mounted reports/ directory and the
+        actual Gold columns from Neon public.* by default. For pure unit tests:
+        tmdl_texts ({table: tmdl string}) replaces the files, and column_mapping
+        ({table: iterable of column names}) replaces the database query.
+
+        Measures and calculated columns are not data columns and are ignored.
+
+        Runs immediately before power_bi_refresh. The failure it catches is the
+        one that broke the refresh on Dec 24: the model still selected
+        date_of_birth after it was removed from Gold, and the refresh failed
+        with an opaque error instead of naming the missing column.
+        """
+        print("Validating Gold schema against semantic model definitions...")
+
+        if tmdl_texts is not None:
+            expected_columns = {
+                table: _parse_tmdl_columns(text) for table, text in tmdl_texts.items()
+            }
+            empty_tables = sorted(
+                table for table, cols in expected_columns.items() if not cols
+            )
+            if not expected_columns or empty_tables:
+                raise RuntimeError(
+                    "Semantic model TMDL text defines no data columns for: "
+                    f"{', '.join(empty_tables) or 'no tables'}"
+                )
+        else:
+            expected_columns = _read_model_columns(reports_dir)
+
+        if column_mapping is not None:
+            actual_columns = {
+                table: set(columns) for table, columns in column_mapping.items()
+            }
+        else:
+            actual_columns = _fetch_gold_columns(list(expected_columns))
+
+        missing = {}
+        for table, required_columns in expected_columns.items():
+            lacking = sorted(required_columns - actual_columns.get(table, set()))
+            if lacking:
+                missing[table] = lacking
+
+        if missing:
+            error_lines = [
+                "Gold schema validation failed - the semantic model expects "
+                "columns that Gold does not produce:"
+            ]
+            for table, cols in missing.items():
+                for col in cols:
+                    error_lines.append(f"  * {table}.{col}")
+            raise ValueError(
+                "\n".join(error_lines)
+                + "\n\nRemove these columns from the semantic model before refreshing Power BI."
+            )
+
+        print("Gold schema validation passed - all model columns exist in Gold tables")
+
+    # Task 7a: Power BI Gold Schema Column Guard
+    t7a_gold_column_guard = PythonOperator(
+        task_id="validate_gold_columns",
+        python_callable=_validate_gold_columns,
+    )
+
     # Task 7: Power BI Refresh Trigger
     t7_power_bi_refresh = PythonOperator(
         task_id="power_bi_refresh",
@@ -469,5 +776,6 @@ with DAG(
         >> t4_gold_transformations
         >> t5_reconciliation_checks
         >> t6_iceberg_maintenance
+        >> t7a_gold_column_guard
         >> t7_power_bi_refresh
     )

@@ -17,12 +17,12 @@ table dim_patients
 
 		annotation SummarizationSetBy = Automatic
 
-	column date_of_birth
-		dataType: dateTime
-		formatString: Long Date
+	column birth_year
+		dataType: int64
+		formatString: 0
 		lineageTag: dd39c817-edd0-4ac8-8317-ee877fa7650a
 		summarizeBy: none
-		sourceColumn: date_of_birth
+		sourceColumn: birth_year
 
 		annotation SummarizationSetBy = Automatic
 
@@ -65,7 +65,7 @@ table dim_patients
 		source =
 				let
 				    Source = PostgreSQL.Database(pNeonServer, pNeonDatabase),
-				    Data = Value.NativeQuery(Source, "SELECT patient_id, gender, date_of_birth, age, age_group, insurance_provider, registration_date FROM public.dim_patients", null, [EnableFolding=true])
+				    Data = Value.NativeQuery(Source, "SELECT patient_id, gender, birth_year, age, age_group, insurance_provider, registration_date FROM public.dim_patients", null, [EnableFolding=true])
 				in
 				    Data
 

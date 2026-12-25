@@ -9,7 +9,7 @@ model Model
 
 annotation __PBI_TimeIntelligenceEnabled = 0
 
-annotation PBI_QueryOrder = ["dim_date","dim_doctors","dim_patients","dim_treatments","fact_appointments","fact_billing_treatments","_Measures","pNeonServer","pNeonDatabase"]
+annotation PBI_QueryOrder = ["dim_date","dim_doctors","dim_patients","dim_treatments","fact_appointments","fact_billing","fact_billing_treatments","fact_treatment_financials","_Measures","pNeonServer","pNeonDatabase"]
 
 annotation PBI_ProTooling = ["DevMode"]
 
@@ -20,6 +20,8 @@ ref table dim_treatments
 ref table fact_appointments
 ref table fact_billing_treatments
 ref table _Measures
+ref table fact_billing
+ref table fact_treatment_financials
 
 ref cultureInfo en-US
 

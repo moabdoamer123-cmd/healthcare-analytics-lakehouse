@@ -39,18 +39,30 @@ class TestSourceQuery:
         assert "WHERE" not in query
         assert "_source_updated_at" not in query
 
-    def test_incremental_extract_filters_and_projects_the_watermark(self, lakehouse_io):
+    def test_incremental_extract_bounds_the_window_and_projects_the_watermark(
+        self, lakehouse_io
+    ):
         query = lakehouse_io.source_query(
-            "patients", since=datetime(2026, 1, 2, 3, 4, 5), include_watermark=True
+            "patients",
+            since=datetime(2026, 1, 2, 3, 4, 5),
+            until=datetime(2026, 1, 2, 4, 0, 0),
+            include_watermark=True,
         )
-        assert "WHERE \"updated_at\" > TIMESTAMP '2026-01-02 03:04:05.000000'" in query
+        assert '"updated_at" >= TIMESTAMP \'2026-01-02 03:04:05.000000\'' in query
+        assert '"updated_at" <  TIMESTAMP \'2026-01-02 04:00:00.000000\'' in query
         assert '"updated_at" AS "_source_updated_at"' in query
         assert '"raw"."patients"' in query
 
     def test_watermark_is_not_part_of_the_projection_by_default(self, lakehouse_io):
         query = lakehouse_io.source_query("billing", since="2026-02-01T00:00:00")
-        assert "WHERE \"updated_at\" > TIMESTAMP '2026-02-01 00:00:00.000000'" in query
+        assert '"updated_at" >= TIMESTAMP \'2026-02-01 00:00:00.000000\'' in query
         assert "_source_updated_at" not in query
+
+    def test_until_only_bounds_the_upper_edge(self, lakehouse_io):
+        query = lakehouse_io.source_query(
+            "patients", until=datetime(2026, 3, 1, 0, 0, 0)
+        )
+        assert '"updated_at" <  TIMESTAMP \'2026-03-01 00:00:00.000000\'' in query
 
 
 class TestWatermarkBoundary:
@@ -239,23 +251,60 @@ class TestScopedPruning:
         assert lakehouse_io.stale_keys(affected, valid, "patient_id").count() == 0
 
 
-class TestBronzeModeSelection:
-    def test_table_without_watermark_falls_back_to_full(self, bronze):
-        label, since = bronze.extract_mode("patients", set(), datetime(2026, 1, 1))
-        assert label.startswith("full")
-        assert since is None
+class TestBronzeWindowDedup:
+    """Step 4: a shared `_source_updated_at` must not re-append the same rows."""
 
-    def test_first_run_is_full_and_initialises_the_watermark(self, bronze):
-        label, since = bronze.extract_mode("patients", {"patients"}, None)
-        assert label.startswith("full")
-        assert since is None
+    def _frame(self, spark, rows):
+        return spark.createDataFrame(
+            rows, "patient_id int, _source_updated_at timestamp, _row_hash long"
+        )
 
-    def test_later_runs_are_incremental(self, bronze, lakehouse_io):
-        marker = datetime(2026, 3, 4, 5, 6, 7)
-        label, since = bronze.extract_mode("patients", {"patients"}, marker)
+    def test_same_window_is_appended_once_and_replayed_window_appends_zero(
+        self, spark, bronze, lakehouse_io, monkeypatch
+    ):
+        table = "patients"
+        view = "bronze_patients_step4"
+        columns = ["patient_id", lakehouse_io.WATERMARK_ALIAS, "_row_hash"]
+        monkeypatch.setattr(bronze.lh, "qualified", lambda namespace, name: view)
+        monkeypatch.setattr(bronze.lh, "table_exists", lambda s, namespace, name: True)
+        monkeypatch.setattr(bronze.lh, "table_columns", lambda s, namespace, name: columns)
 
-        assert label.startswith("incremental")
-        assert since == marker - timedelta(seconds=lakehouse_io.BRONZE_LOOKBACK_SECONDS)
+        same_instant = datetime(2026, 1, 1, 0, 0, 0)
+        until = datetime(2026, 1, 2, 0, 0, 0)
+        query = lakehouse_io.source_query(
+            table,
+            since=same_instant,
+            until=until,
+            include_watermark=True,
+        )
+        assert '"updated_at" >= TIMESTAMP \'2026-01-01 00:00:00.000000\'' in query
+        assert '"updated_at" <  TIMESTAMP \'2026-01-02 00:00:00.000000\'' in query
+
+        # Bronze table exists but is empty: the first window appends both rows.
+        spark.createDataFrame(
+            [],
+            "patient_id int, _source_updated_at timestamp, _row_hash long",
+        ).createOrReplaceTempView(view)
+        first_batch = self._frame(
+            spark,
+            [(1, same_instant, 100), (2, same_instant, 200)],
+        )
+        first_new = bronze.filter_already_ingested(
+            first_batch, bronze.existing_versions(spark, table)
+        )
+        assert first_new.count() == 2
+        first_new.createOrReplaceTempView(view)
+
+        # Second read of the same window: both rows are already in Bronze.
+        replay_batch = self._frame(
+            spark,
+            [(1, same_instant, 100), (2, same_instant, 200)],
+        )
+        second_new = bronze.filter_already_ingested(
+            replay_batch, bronze.existing_versions(spark, table)
+        )
+        assert second_new.count() == 0
+        spark.catalog.dropTempView(view)
 
 
 class TestKeyBasedSilverReconciliation:

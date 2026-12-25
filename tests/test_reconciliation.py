@@ -211,10 +211,10 @@ class TestGoldStructure:
     def test_revenue_variance_formula(self, reconciliation, catalog, monkeypatch, spark):
         catalog.register(
             reconciliation.lh.GOLD,
-            "fact_billing_treatments",
+            "fact_treatment_financials",
             spark.createDataFrame(
                 [(1000.0, 400.0, 600.0)],
-                ["billed_amount", "treatment_cost", "revenue_variance"],
+                ["total_billed_amount", "treatment_cost", "revenue_variance"],
             ),
         )
         catalog.install(monkeypatch, reconciliation)
@@ -228,10 +228,10 @@ class TestGoldStructure:
     ):
         catalog.register(
             reconciliation.lh.GOLD,
-            "fact_billing_treatments",
+            "fact_treatment_financials",
             spark.createDataFrame(
                 [(1000.0, 400.0, 1400.0)],
-                ["billed_amount", "treatment_cost", "revenue_variance"],
+                ["total_billed_amount", "treatment_cost", "revenue_variance"],
             ),
         )
         catalog.install(monkeypatch, reconciliation)

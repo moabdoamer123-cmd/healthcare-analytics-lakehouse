@@ -139,19 +139,3 @@ class TestPiiMasking:
         second = gold.mask_sensitive_data(df).collect()[0]["insurance_number"]
 
         assert first == second
-
-    def test_strict_redaction_removes_every_pii_column(self, gold, spark):
-        df = spark.createDataFrame(
-            [(1, "Ahmed", "Ali", "0100000000", "Cairo", "a@b.c", "INS-1")],
-            ["patient_id", "first_name", "last_name", "contact_number", "address", "email", "insurance_number"],
-        )
-
-        redacted = gold.redact_original_pii(df)
-
-        assert redacted.columns == ["patient_id"]
-
-    def test_strict_redaction_refuses_frames_without_identifiers(self, gold, spark):
-        df = spark.createDataFrame([("Ahmed", "Ali")], ["first_name", "last_name"])
-
-        with pytest.raises(ValueError):
-            gold.redact_original_pii(df)

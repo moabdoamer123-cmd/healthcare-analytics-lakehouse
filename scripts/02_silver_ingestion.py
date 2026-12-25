@@ -46,10 +46,10 @@ def latest_bronze(spark, table_name, pk_col):
 def apply_dq_gateway(df, table_name, pk_col, rules):
     null_pk_cond = F.col(pk_col).isNull()
 
-    window = Window.partitionBy(pk_col).orderBy(
-        F.col("_ingested_at").desc(),
-        F.col("_row_hash").desc(),
-    )
+    order = [F.col("_ingested_at").desc(), F.col("_row_hash").desc()]
+    if "_source_updated_at" in df.columns:      # older Bronze tables do not have it yet
+        order.insert(0, F.col("_source_updated_at").desc_nulls_last())
+    window = Window.partitionBy(pk_col).orderBy(*order)
     df = df.withColumn("_rn", F.row_number().over(window))
     dup_cond = (F.col("_rn") > 1) & F.col(pk_col).isNotNull()
 
@@ -206,14 +206,62 @@ def reconcile_counts(spark, table_name, pk_col):
     return is_balanced
 
 
+def record_changes(spark, valid_df, table_name, pk_col, run_id):
+    """Append old -> new for every row whose non-key columns actually changed."""
+    if not lh.table_exists(spark, lh.SILVER, table_name):
+        return 0
+    old = spark.table(lh.qualified(lh.SILVER, table_name))
+    # Lineage columns change on every run; they are not business values.
+    cols = [
+        c for c in valid_df.columns
+        if c in old.columns and c != pk_col and not c.startswith("_")
+    ]
+    if not cols:
+        return 0
+
+    j = old.alias("o").join(
+        valid_df.alias("n"), F.col(f"o.{pk_col}") == F.col(f"n.{pk_col}"), "inner"
+    )
+    changed = F.filter(
+        F.array(*[
+            F.when(
+                ~F.col(f"o.{c}").cast("string").eqNullSafe(F.col(f"n.{c}").cast("string")),
+                F.lit(c),
+            )
+            for c in cols
+        ]),
+        lambda x: x.isNotNull(),
+    )
+    log = (
+        j.select(
+            F.lit(table_name).alias("table_name"),
+            F.col(f"n.{pk_col}").cast("string").alias("key_value"),
+            changed.alias("changed_columns"),
+            F.to_json(F.struct(*[F.col(f"o.{c}").alias(c) for c in cols])).alias("old_values"),
+            F.to_json(F.struct(*[F.col(f"n.{c}").alias(c) for c in cols])).alias("new_values"),
+            F.lit(run_id).alias("run_id"),
+            F.current_timestamp().alias("detected_at"),
+        )
+        .filter(F.size("changed_columns") > 0)
+    )
+    n = log.count()
+    if n:
+        lh.append_table(spark, log, lh.SILVER, "_change_log")
+        print(f"   [NOTE] {n} changed row(s) recorded in silver._change_log")
+    return n
+
+
 def publish_silver(spark, valid_df, table_name, pk_col, affected_df):
     valid_df = valid_df.cache()
+    # Record old -> new before the MERGE overwrites the old values.
+    record_changes(spark, valid_df, table_name, pk_col, RUN_ID)
     action = lh.upsert_table(spark, valid_df, lh.SILVER, table_name, pk_col)
     # Only keys reprocessed in this batch may be pruned, otherwise an
     # incremental run would delete every key it did not touch.
     pruned = lh.prune_to_keys(
         spark, lh.SILVER, table_name, pk_col, valid_df, affected_keys_df=affected_df
     )
+    lh.record_changed_keys(spark, table_name, affected_df, pk_col, RUN_ID)
     valid_count = valid_df.count()
     valid_df.unpersist()
     print(
