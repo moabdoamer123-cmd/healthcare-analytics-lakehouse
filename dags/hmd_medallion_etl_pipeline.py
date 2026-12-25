@@ -576,164 +576,183 @@ with DAG(
         bash_command="python /opt/airflow/scripts/07_iceberg_maintenance.py",
     )
 
-    def _validate_gold_columns():
+    def _parse_tmdl_columns(tmdl_text):
+        """Return the real data column names defined in one table .tmdl file.
+
+        Measures (`measure ...`) and calculated columns (`column 'Name' = ...`)
+        are not data columns and are ignored. Parsing stops at the partition
+        section because the M query below it can mention column names too.
         """
-        Verify the Power BI semantic model column requirements match the Gold tables in Postgres.
-        Fails with a clear message naming every missing column and table.
-
-        Reads semantic model definitions from the mounted reports/ directory (.tmdl files) to
-        stay correct when the model changes. Measures and calculated columns are excluded; only
-        real data columns count.
-
-        Meant to be run immediately before power_bi_refresh. The failure it catches is the
-        one that broke the refresh on Dec 24: the model still selected date_of_birth after
-        Step 8 removed it, and the refresh failed with an opaque error instead of naming
-        the missing column.
-        """
-        print("🔍 Validating Gold schema against semantic model definitions...")
-
-        # Decode mapped table names: 'fact_billing_treatments' in model -> 'public.fact_billing_treatments' in SQL
-        table_name_mapping = {
-            "fact_appointments": "public.fact_appointments",
-            "fact_billing": "public.fact_billing",
-            "fact_billing_treatments": "public.fact_billing_treatments",
-            "fact_treatment_financials": "public.fact_treatment_financials",
-            "dim_patients": "public.dim_patients",
-            "dim_doctors": "public.dim_doctors",
-            "dim_treatments": "public.dim_treatments",
-            "dim_date": "public.dim_date",
-        }
-
-        # Parse .tmdl files to extract real data columns only (exclude measures, calculated columns, type columns)
-        expected_columns = {}
-        reports_dir = Path("/opt/airflow/reports")
-        tmdl_files = {
-            "fact_appointments": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/fact_appointments.tmdl",
-            "fact_billing": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/fact_billing.tmdl",
-            "fact_billing_treatments": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/fact_billing_treatments.tmdl",
-            "fact_treatment_financials": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/fact_treatment_financials.tmdl",
-            "dim_patients": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/dim_patients.tmdl",
-            "dim_doctors": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/dim_doctors.tmdl",
-            "dim_treatments": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/dim_treatments.tmdl",
-            "dim_date": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/dim_date.tmdl",
-        }
-
-        for model_table, tmdl_path in tmdl_files.items():
-            sql_table = table_name_mapping.get(model_table)
-            if not sql_table:
-                print(f"   ⚠️  Model table {model_table} not found in mapping")
+        columns = set()
+        for raw_line in tmdl_text.splitlines():
+            line = raw_line.strip()
+            if line.startswith("partition "):
+                break
+            if not line.startswith("column "):
                 continue
+            spec = line[len("column "):].strip()
+            if not spec or "=" in spec:
+                continue
+            if spec.startswith("'") and spec.endswith("'"):
+                spec = spec[1:-1]
+            columns.add(spec)
+        return columns
 
-            semantic_model_path = reports_dir / tmdl_path
-            if not semantic_model_path.exists():
-                raise FileNotFoundError(
-                    f"Semantic model file not found at {semantic_model_path}. "
-                    f"Please ensure reports/ is mounted into the Airflow container."
-                )
+    def _read_model_columns(reports_dir):
+        """Read semantic model data columns from the mounted .tmdl files.
 
-            real_columns = set()
-            with open(semantic_model_path, "r", encoding="utf-8") as f:
-                in_column_section = False
-                for line in f:
-                    # Skip header and partition sections
-                    if line.strip().startswith("part") or line.strip() == "annotation PBI_ResultType = Table":
-                        in_column_section = False
-                        continue
-                    if "annotation PBI_ResultType = Table" in line:
-                        # Skip empty lines before table footer
-                        continue
-
-                    # Detect column section by encountering a "column" line
-                    if line.strip().startswith("column "):
-                        in_column_section = True
-                        # Extract column name (everything after "column ")
-                        col_name = line.strip()[7:].strip()  # "[7:]": len("column ")
-                        # Skip calculated columns and measures (anything with "dataType:" but not a real type)
-                        if ":" in col_name and not col_name.startswith(("_", "Sum", "Avg", "Min", "Max", "Count")):
-                            # Extract just the column name before potential type annotation
-                            # Example: "bill_id dataType: string" -> "bill_id"
-                            col_name = col_name.split()[0]
-                            real_columns.add(col_name)
-                    elif not line.strip():
-                        # Blank line ends the column section
-                        if in_column_section:
-                            break
-
-            expected_columns[sql_table] = real_columns
-
-        # Get connection details for Postgres Gold schema
-        postgres_host = os.getenv("POSTGRES_HOST")
-        postgres_port = os.getenv("POSTGRES_PORT", "5432")
-        postgres_db = os.getenv("POSTGRES_DB")
-        postgres_user = os.getenv("POSTGRES_USER")
-        postgres_password = os.getenv("POSTGRES_PASSWORD")
-
-        if not all([postgres_host, postgres_db, postgres_user, postgres_password]):
-            raise ValueError(
-                "Postgres Gold schema validation skipped: "
-                "POWERBI_TENANT_ID, CLIENT_ID, DATASET_ID, WORKSPACE_ID, "
-                "POWERBI_REFRESH_TOKEN, POSTGRES_HOST, POSTGRES_PORT, POSTGRES_DB, "
-                "POSTGRES_USER, POSTGRES_PASSWORD are required."
+        Fails loudly when the model files cannot be read. Skipping the check or
+        falling back to a hardcoded list would hide the drift this guard exists
+        to catch.
+        """
+        tables_dir = (
+            Path(reports_dir)
+            / "Healthcare_Operational_Efficiency.SemanticModel"
+            / "definition"
+            / "tables"
+        )
+        if not tables_dir.is_dir():
+            raise RuntimeError(
+                f"Cannot read semantic model TMDL directory {tables_dir}: "
+                "directory does not exist. Check that ./reports is mounted at "
+                "/opt/airflow/reports in docker-compose.yaml."
             )
-
-        # Fetch actual column list from information_schema for Gold tables
-        missing = {}
-
-        try:
-            conn = psycopg2.connect(host=postgres_host, port=postgres_port, dbname=postgres_db,
-                                    user=postgres_user, password=postgres_password, sslmode="require")
-            cursor = conn.cursor()
-
-            for sql_table, real_columns in expected_columns.items():
-                table_name = sql_table.split(".")[-1]  # Extract table name without schema
-                cursor.execute("""
-                    SELECT column_name
-                    FROM information_schema.columns
-                    WHERE table_schema = 'public'
-                      AND table_name = %s
-                    ORDER BY ordinal_position;
-                """, (table_name,))
-
-                actual_columns = {row[0] for row in cursor.fetchall()}
-
-                # Find missing columns (expected but not in actual)
-                missing_in_table = real_columns - actual_columns
-                if missing_in_table:
-                    missing[sql_table] = sorted(missing_in_table)
-
-            cursor.close()
-            conn.close()
-
-        except FileNotFoundError as e:
-            raise e
-        except Exception as e:
-            # If .tmdl parsing fails, fall back to hardcoded list for robustness
-            error_msg = str(e)
-            if "not found" in error_msg or "exists" not in error_msg:
-                # Probable issue with reports/ mount - raise with clear message
-                raise ValueError(
-                    f"Failed to read semantic model .tmdl files: {error_msg}. "
-                    f"Please verify that ./reports is mounted into the Airflow container "
-                    f"(docker-compose.yaml volume mount: - ./reports:/opt/airflow/reports)."
+        model_files = sorted(
+            path for path in tables_dir.glob("*.tmdl") if not path.stem.startswith("_")
+        )
+        if not model_files:
+            raise RuntimeError(
+                f"Cannot read semantic model TMDL files in {tables_dir}: "
+                "no table .tmdl files found. Check that ./reports is mounted at "
+                "/opt/airflow/reports in docker-compose.yaml."
+            )
+        expected = {}
+        for path in model_files:
+            try:
+                tmdl_text = path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Cannot read semantic model file {path}: {exc}"
+                ) from exc
+            columns = _parse_tmdl_columns(tmdl_text)
+            if not columns:
+                raise RuntimeError(
+                    f"Semantic model file {path} defines no data columns; "
+                    "refusing to continue with an empty expectation."
                 )
-            raise
+            expected[path.stem] = columns
+        return expected
 
-        # Report failures
+    def _fetch_gold_columns(table_names):
+        """Column names currently present in Neon public.<table> for each table."""
+        neon_host = os.getenv("NEON_HOST")
+        neon_port = os.getenv("NEON_PORT", "5432")
+        neon_db = os.getenv("NEON_DB")
+        neon_user = os.getenv("NEON_USER")
+        neon_password = os.getenv("NEON_PASSWORD")
+        required = {
+            "NEON_HOST": neon_host,
+            "NEON_DB": neon_db,
+            "NEON_USER": neon_user,
+            "NEON_PASSWORD": neon_password,
+        }
+        missing_env = [name for name, value in required.items() if not value]
+        if missing_env:
+            raise RuntimeError(
+                "Cannot validate the Gold schema against the semantic model: "
+                f"missing environment variables {', '.join(missing_env)}."
+            )
+        conn = psycopg2.connect(
+            host=neon_host,
+            port=neon_port,
+            dbname=neon_db,
+            user=neon_user,
+            password=neon_password,
+            sslmode="require",
+            connect_timeout=30,
+        )
+        try:
+            with conn.cursor() as cursor:
+                actual = {}
+                for table in table_names:
+                    cursor.execute(
+                        """
+                        SELECT column_name
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND table_name = %s
+                        ORDER BY ordinal_position
+                        """,
+                        (table,),
+                    )
+                    actual[table] = {row[0] for row in cursor.fetchall()}
+        finally:
+            conn.close()
+        return actual
+
+    def _validate_gold_columns(
+        tmdl_texts=None,
+        column_mapping=None,
+        reports_dir="/opt/airflow/reports",
+    ):
+        """Verify the Power BI semantic model columns exist in the Gold tables.
+
+        Reads the model definitions from the mounted reports/ directory and the
+        actual Gold columns from Neon public.* by default. For pure unit tests:
+        tmdl_texts ({table: tmdl string}) replaces the files, and column_mapping
+        ({table: iterable of column names}) replaces the database query.
+
+        Measures and calculated columns are not data columns and are ignored.
+
+        Runs immediately before power_bi_refresh. The failure it catches is the
+        one that broke the refresh on Dec 24: the model still selected
+        date_of_birth after it was removed from Gold, and the refresh failed
+        with an opaque error instead of naming the missing column.
+        """
+        print("Validating Gold schema against semantic model definitions...")
+
+        if tmdl_texts is not None:
+            expected_columns = {
+                table: _parse_tmdl_columns(text) for table, text in tmdl_texts.items()
+            }
+            empty_tables = sorted(
+                table for table, cols in expected_columns.items() if not cols
+            )
+            if not expected_columns or empty_tables:
+                raise RuntimeError(
+                    "Semantic model TMDL text defines no data columns for: "
+                    f"{', '.join(empty_tables) or 'no tables'}"
+                )
+        else:
+            expected_columns = _read_model_columns(reports_dir)
+
+        if column_mapping is not None:
+            actual_columns = {
+                table: set(columns) for table, columns in column_mapping.items()
+            }
+        else:
+            actual_columns = _fetch_gold_columns(list(expected_columns))
+
+        missing = {}
+        for table, required_columns in expected_columns.items():
+            lacking = sorted(required_columns - actual_columns.get(table, set()))
+            if lacking:
+                missing[table] = lacking
+
         if missing:
             error_lines = [
-                "❌ Gold schema validation failed — missing columns in semantic model:",
+                "Gold schema validation failed - the semantic model expects "
+                "columns that Gold does not produce:"
             ]
-            for sql_table, cols in missing.items():
-                table_name = sql_table.split(".")[-1]
-                error_lines.append(f"  • {table_name}: {', '.join(cols)} to be removed from model")
-            error_line = "\n".join(error_lines)
-            error_text = (
-                "The semantic model references columns that no longer exist in the Gold tables. "
-                "Please remove these columns from the semantic model definition before refreshing."
+            for table, cols in missing.items():
+                for col in cols:
+                    error_lines.append(f"  * {table}.{col}")
+            raise ValueError(
+                "\n".join(error_lines)
+                + "\n\nRemove these columns from the semantic model before refreshing Power BI."
             )
-            raise ValueError(f"{error_line}\n\n{error_text}")
 
-        print("✅ Gold schema validation passed — all semantic model columns present in tables")
+        print("Gold schema validation passed - all model columns exist in Gold tables")
 
     # Task 7a: Power BI Gold Schema Column Guard
     t7a_gold_column_guard = PythonOperator(
