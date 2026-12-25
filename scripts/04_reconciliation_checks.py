@@ -170,6 +170,108 @@ def gold_key_difference_check(spark, silver_table, gold_table, silver_key, gold_
     )
 
 
+# Columns copied unchanged from Silver into Gold. Renamed columns are mapped as
+# (silver_column, gold_column). Derived columns (age_group, birth_year, is_paid,
+# money aggregates) are checked by their own formulas, not by value parity.
+VALUE_PARITY_SPECS = (
+    (
+        "patients", "dim_patients", "patient_id", "patient_id",
+        (("gender", "gender"), ("insurance_provider", "insurance_provider"),
+         ("registration_date", "registration_date")),
+    ),
+    (
+        "doctors", "dim_doctors", "doctor_id", "doctor_id",
+        (("specialization", "specialization"), ("hospital_branch", "hospital_branch"),
+         ("years_experience", "years_experience")),
+    ),
+    (
+        "treatments", "dim_treatments", "treatment_id", "treatment_id",
+        (("appointment_id", "appointment_id"), ("treatment_type", "treatment_type"),
+         ("description", "description"), ("treatment_date", "treatment_date")),
+    ),
+    (
+        "appointments", "fact_appointments", "appointment_id", "appointment_id",
+        (("patient_id", "patient_id"), ("doctor_id", "doctor_id"),
+         ("appointment_date", "date_key"), ("appointment_timestamp", "appointment_timestamp"),
+         ("status", "appointment_status"), ("is_noshow", "is_noshow")),
+    ),
+    (
+        "treatments", "fact_treatments", "treatment_id", "treatment_id",
+        (("appointment_id", "appointment_id"), ("treatment_type", "treatment_type"),
+         ("description", "description"), ("cost", "treatment_cost"),
+         ("treatment_cost_status", "treatment_cost_status")),
+    ),
+    (
+        "billing", "fact_billing", "bill_id", "bill_id",
+        (("patient_id", "patient_id"), ("treatment_id", "treatment_id"),
+         ("bill_date", "date_key"), ("payment_method", "payment_method"),
+         ("payment_status", "payment_status"), ("amount", "billed_amount"),
+         ("billing_status", "billing_status")),
+    ),
+    (
+        "billing", "fact_billing_treatments", "bill_id", "bill_id",
+        (("patient_id", "patient_id"), ("treatment_id", "treatment_id"),
+         ("bill_date", "date_key"), ("payment_method", "payment_method"),
+         ("payment_status", "payment_status"), ("amount", "billed_amount")),
+    ),
+    (
+        "treatments", "fact_treatment_financials", "treatment_id", "treatment_id",
+        (("appointment_id", "appointment_id"), ("treatment_type", "treatment_type"),
+         ("cost", "treatment_cost")),
+    ),
+)
+
+MAX_MISMATCH_KEYS = 10
+
+
+def _value_checksum(df, key_col, columns):
+    """One SHA-256 fingerprint per key over the mapped business columns."""
+    parts = []
+    for silver_col, gold_col in columns:
+        source_col = silver_col if silver_col in df.columns else gold_col
+        parts.append(F.coalesce(F.col(source_col).cast("string"), F.lit("<NULL>")))
+    return df.select(
+        F.col(key_col).cast("string").alias("_key"),
+        F.sha2(F.concat_ws("\x1f", *parts), 256).alias("_checksum"),
+    ).where(F.col("_key").isNotNull())
+
+
+def silver_to_gold_value_parity_check(
+    spark, silver_table, gold_table, silver_key, gold_key, columns
+):
+    """Per-key checksum of the business columns on Silver and on Gold.
+
+    Row counts, key sets and money sums do not catch a corrupted non-monetary
+    value (treatment_type, status, appointment_timestamp). This compares a
+    checksum per business key and names the first mismatching keys.
+    """
+    silver = spark.table(lh.qualified(lh.SILVER, silver_table))
+    gold = spark.table(lh.qualified(lh.GOLD, gold_table))
+
+    silver_ck = _value_checksum(silver, silver_key, columns)
+    gold_ck = _value_checksum(
+        gold, gold_key, [(gold_col, gold_col) for _, gold_col in columns]
+    )
+
+    joined = silver_ck.alias("s").join(gold_ck.alias("g"), "_key", "full_outer")
+    mismatched = joined.where(
+        F.col("s._checksum").isNull()
+        | F.col("g._checksum").isNull()
+        | (F.col("s._checksum") != F.col("g._checksum"))
+    )
+    mismatch_count = mismatched.count()
+    sample_keys = [
+        row["_key"]
+        for row in mismatched.orderBy("_key").limit(MAX_MISMATCH_KEYS).collect()
+    ]
+    check(
+        f"Value parity [Silver.{silver_table} -> Gold.{gold_table}]",
+        mismatch_count == 0,
+        f"mismatched_keys={mismatch_count} first_keys={sample_keys}",
+    )
+    return sample_keys
+
+
 def revenue_variance_sanity_check(spark):
     """
     Verifies the revenue_variance FORMULA itself, not just data completeness:
@@ -238,6 +340,12 @@ def run_end_to_end_reconciliation():
     gold_key_difference_check(spark, "treatments", "fact_treatments", "treatment_id", "treatment_id")
     gold_key_difference_check(spark, "appointments", "fact_appointments", "appointment_id", "appointment_id")
     gold_key_difference_check(spark, "billing", "fact_billing", "bill_id", "bill_id")
+
+    print("\n--- Stage 2: Silver -> Gold (value-level parity) ---")
+    for silver_table, gold_table, silver_key, gold_key, columns in VALUE_PARITY_SPECS:
+        silver_to_gold_value_parity_check(
+            spark, silver_table, gold_table, silver_key, gold_key, columns
+        )
 
     print("\n--- Stage 2: Silver -> Gold (financial sums) ---")
     # `cost` is a monetary measure and lives in the treatment fact, not in
