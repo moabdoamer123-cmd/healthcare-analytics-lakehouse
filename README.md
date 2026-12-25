@@ -241,7 +241,7 @@ Gold is written to Iceberg (`lakehouse.gold.<table>`) with `MERGE INTO` on each 
 - Gold reads `lakehouse.silver.*` directly — there is **no Parquet mirror** anymore, so only one version of the truth exists;
 - the first run creates the table; later runs MERGE only the keys this run touched (`silver._changed_keys` for the run id) and DELETE scoped keys that left the valid set;
 - a schema change (for example a column removed from a dimension) triggers a single full reload, then `MERGE INTO` resumes;
-- the Neon serving tables are published by loading `<table>__staging` first and then running `DROP` + `RENAME` in a single transaction, so Power BI never reads a half-written table.
+- the Neon serving tables are published incrementally: only the keys this run touched are staged in `<table>__staging` and `MERGE`d into the serving table; the first run (or a schema change) loads the full table and runs `DROP` + `RENAME` in a single transaction, so Power BI never reads a half-written table.
 
 ```sql
 -- time travel / snapshot inspection on the Gold layer
