@@ -247,7 +247,7 @@ def record_changes(spark, valid_df, table_name, pk_col, run_id):
     n = log.count()
     if n:
         lh.append_table(spark, log, lh.SILVER, "_change_log")
-        print(f"   🧾 {n} changed row(s) recorded in silver._change_log")
+        print(f"   [📝] {n} changed row(s) recorded in silver._change_log")
     return n
 
 
