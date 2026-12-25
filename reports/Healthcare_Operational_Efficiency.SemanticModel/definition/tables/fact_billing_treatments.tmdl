@@ -67,7 +67,7 @@ table fact_billing_treatments
 		annotation SummarizationSetBy = Automatic
 
 	column billed_amount
-		dataType: decimal
+		dataType: double
 		formatString: \$#,0;(\$#,0);\$#,0
 		lineageTag: bcfec777-b1db-42b5-a07b-b006455c98b5
 		summarizeBy: sum
