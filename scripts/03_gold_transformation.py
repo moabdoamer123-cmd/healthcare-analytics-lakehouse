@@ -26,6 +26,7 @@ from pyspark.sql import functions as F
 from pyspark.sql.types import DecimalType
 
 import os
+import time
 
 try:
     # The Airflow image installs psycopg2-binary; a bare local machine may not.
@@ -168,21 +169,33 @@ def _serving_columns(conn, table_name):
         return [row[0] for row in cur.fetchall()]
 
 
-def _load_staging(df, staging_table):
-    """Load a DataFrame into the staging table through JDBC."""
-    conn = _neon_connect()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(f'DROP TABLE IF EXISTS "{staging_table}"')
-        conn.commit()
-    finally:
-        conn.close()
+def _load_staging(df, staging_table, attempts=3):
+    """Load a DataFrame into the staging table through JDBC.
 
-    (
-        df.write.mode("overwrite")
-        .option("truncate", "true")
-        .jdbc(NEON_JDBC_URL, staging_table, properties=NEON_WRITE_PROPERTIES)
-    )
+    A pooled Neon connection can drop with EOFException during a burst of
+    staging writes, so a failed load is retried with a short backoff after
+    recreating the staging table.
+    """
+    for attempt in range(1, attempts + 1):
+        conn = _neon_connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f'DROP TABLE IF EXISTS "{staging_table}"')
+            conn.commit()
+        finally:
+            conn.close()
+
+        try:
+            (
+                df.write.mode("overwrite")
+                .option("truncate", "true")
+                .jdbc(NEON_JDBC_URL, staging_table, properties=NEON_WRITE_PROPERTIES)
+            )
+            return
+        except Exception:
+            if attempt == attempts:
+                raise
+            time.sleep(5 * attempt)
 
 
 def _serving_row_count(cur, table_name):
@@ -251,6 +264,10 @@ def publish_to_neon_atomic(df, table_name, pk_col=None, stale_keys=None, full_df
     try:
         with conn.cursor() as cur:
             served_before = _serving_row_count(cur, table_name)
+            # Serving tables have no primary key, and Neon publishes updates
+            # through logical replication: without a replica identity, DELETE
+            # and MERGE fail with ObjectNotInPrerequisiteState.
+            cur.execute(f'ALTER TABLE "{table_name}" REPLICA IDENTITY FULL')
             deleted_rows = 0
             if stale_keys:
                 cur.execute(
