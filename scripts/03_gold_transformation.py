@@ -475,7 +475,9 @@ def main():
         F.sum("amount").alias("treatment_total_billed"),
     )
 
-    # 5. Fact Appointments - grain: one row per appointment
+    # 5. Fact Appointments - grain: one row per appointment.
+    # Free-text reason_for_visit stays in Bronze/Silver only: it can contain
+    # health information and is not published to the Gold serving table.
     fact_appointments = df_appointments.select(
         F.col("appointment_id"),
         F.col("patient_id"),
@@ -484,7 +486,6 @@ def main():
         F.col("appointment_timestamp"),
         F.col("status").alias("appointment_status"),
         F.col("is_noshow"),
-        F.col("reason_for_visit"),
     )
 
     # 6. Fact Treatments - grain: one row per treatment (event + its cost)

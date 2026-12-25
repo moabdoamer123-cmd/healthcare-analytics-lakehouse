@@ -58,7 +58,7 @@ never read as a source (see `lakehouse_io.SOURCE_MAPPING`).
 | `appointment_date` | date | Future allowed only when `Scheduled` (BR-11) |
 | `appointment_time` | text | Padded to `HH:MM:SS` in Silver |
 | `status` | text | Normalised to the 4 allowed values (BR-10) |
-| `reason_for_visit` | text | Dimension attribute on `fact_appointments` |
+| `reason_for_visit` | text | Free text; kept in Bronze/Silver only, dropped from Gold (BR-32) |
 | `updated_at` | timestamptz | Watermark |
 
 ### `raw.treatments`
@@ -144,7 +144,7 @@ the derived ones.
 | `appointment_date` | date | Business date |
 | `appointment_time` | string | Padded `HH:MM:SS` |
 | `status` | string | One of the 4 canonical values (BR-10) |
-| `reason_for_visit` | string | Free text |
+| `reason_for_visit` | string | Free text; stays in Bronze/Silver, not selected into Gold (BR-32) |
 | `appointment_timestamp` | timestamp | `appointment_date` + `appointment_time` |
 | `is_noshow` | boolean | `status = 'No-Show'` (BR-12) |
 
@@ -244,8 +244,8 @@ dates.
 ### `fact_appointments` — one row per appointment
 
 `appointment_id`, `patient_id`, `doctor_id`, `date_key`,
-`appointment_timestamp`, `appointment_status`, `is_noshow`,
-`reason_for_visit`.
+`appointment_timestamp`, `appointment_status`, `is_noshow`.
+Free-text `reason_for_visit` is not included (BR-32).
 
 ### `fact_treatments` — one row per treatment event
 
