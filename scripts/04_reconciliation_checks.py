@@ -204,14 +204,14 @@ VALUE_PARITY_SPECS = (
     (
         "billing", "fact_billing", "bill_id", "bill_id",
         (("patient_id", "patient_id"), ("treatment_id", "treatment_id"),
-         ("bill_date", "date_key"), ("payment_method", "payment_method"),
+         ("bill_date", "date_key", "date"), ("payment_method", "payment_method"),
          ("payment_status", "payment_status"), ("amount", "billed_amount"),
          ("billing_status", "billing_status")),
     ),
     (
         "billing", "fact_billing_treatments", "bill_id", "bill_id",
         (("patient_id", "patient_id"), ("treatment_id", "treatment_id"),
-         ("bill_date", "date_key"), ("payment_method", "payment_method"),
+         ("bill_date", "date_key", "date"), ("payment_method", "payment_method"),
          ("payment_status", "payment_status"), ("amount", "billed_amount")),
     ),
     (
@@ -224,12 +224,21 @@ VALUE_PARITY_SPECS = (
 MAX_MISMATCH_KEYS = 10
 
 
-def _value_checksum(df, key_col, columns):
-    """One SHA-256 fingerprint per key over the mapped business columns."""
+def _value_checksum(df, key_col, columns, side):
+    """One SHA-256 fingerprint per key over the mapped business columns.
+
+    Each column spec is (silver_col, gold_col[, cast]) where an optional cast
+    (for example "date") normalises a Silver timestamp to a Gold date.
+    """
     parts = []
-    for silver_col, gold_col in columns:
-        source_col = silver_col if silver_col in df.columns else gold_col
-        parts.append(F.coalesce(F.col(source_col).cast("string"), F.lit("<NULL>")))
+    for column_spec in columns:
+        silver_col, gold_col = column_spec[0], column_spec[1]
+        cast_to = column_spec[2] if len(column_spec) > 2 else None
+        source_col = silver_col if side == "silver" else gold_col
+        value = F.col(source_col)
+        if cast_to == "date":
+            value = F.to_date(value)
+        parts.append(F.coalesce(value.cast("string"), F.lit("<NULL>")))
     return df.select(
         F.col(key_col).cast("string").alias("_key"),
         F.sha2(F.concat_ws("\x1f", *parts), 256).alias("_checksum"),
@@ -248,10 +257,8 @@ def silver_to_gold_value_parity_check(
     silver = spark.table(lh.qualified(lh.SILVER, silver_table))
     gold = spark.table(lh.qualified(lh.GOLD, gold_table))
 
-    silver_ck = _value_checksum(silver, silver_key, columns)
-    gold_ck = _value_checksum(
-        gold, gold_key, [(gold_col, gold_col) for _, gold_col in columns]
-    )
+    silver_ck = _value_checksum(silver, silver_key, columns, "silver")
+    gold_ck = _value_checksum(gold, gold_key, columns, "gold")
 
     joined = silver_ck.alias("s").join(gold_ck.alias("g"), "_key", "full_outer")
     mismatched = joined.where(
