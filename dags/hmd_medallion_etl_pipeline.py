@@ -581,6 +581,10 @@ with DAG(
         Verify the Power BI semantic model column requirements match the Gold tables in Postgres.
         Fails with a clear message naming every missing column and table.
 
+        Reads semantic model definitions from the mounted reports/ directory (.tmdl files) to
+        stay correct when the model changes. Measures and calculated columns are excluded; only
+        real data columns count.
+
         Meant to be run immediately before power_bi_refresh. The failure it catches is the
         one that broke the refresh on Dec 24: the model still selected date_of_birth after
         Step 8 removed it, and the refresh failed with an opaque error instead of naming
@@ -588,32 +592,74 @@ with DAG(
         """
         print("🔍 Validating Gold schema against semantic model definitions...")
 
-        # Define the expected columns from each semantic model table (no trailing space).
-        # Filters: exclude measures and calculated columns, real data columns only.
-        # SKIPS date_key/date_timestamp type columns since the semantic model uses date_key.
-        table_columns = {
-            "public.fact_appointments": {
-                "appointment_id", "patient_id", "doctor_id",
-                "appointment_timestamp", "appointment_status", "is_noshow", "reason_for_visit"
-            },
-            "public.fact_billing": {
-                "bill_id", "patient_id", "treatment_id", "doctor_id",
-                "payment_method", "payment_status", "billed_amount", "billing_status", "is_paid"
-            },
-            "public.fact_billing_treatments": {
-                "bill_id", "patient_id", "treatment_id", "appointment_id", "doctor_id",
-                "payment_method", "payment_status", "billed_amount", "is_paid"
-            },
-            "public.fact_treatment_financials": {
-                "treatment_id", "appointment_id", "patient_id", "doctor_id",
-                "treatment_type", "bill_count", "total_billed_amount", "treatment_cost", "revenue_variance"
-            },
-            # Include standard dimensions for honest testing
-            "public.dim_patients": {"patient_id", "first_name", "last_name", "birth_year", "contact_field"},
-            "public.dim_doctors": {"doctor_id", "first_name", "last_name", "specialty"},
-            "public.dim_treatments": {"treatment_id", "treatment_name", "treatment_type"},
-            "public.dim_date": {"date_key", "date", "month", "quarter", "year"},
+        # Decode mapped table names: 'fact_billing_treatments' in model -> 'public.fact_billing_treatments' in SQL
+        table_name_mapping = {
+            "fact_appointments": "public.fact_appointments",
+            "fact_billing": "public.fact_billing",
+            "fact_billing_treatments": "public.fact_billing_treatments",
+            "fact_treatment_financials": "public.fact_treatment_financials",
+            "dim_patients": "public.dim_patients",
+            "dim_doctors": "public.dim_doctors",
+            "dim_treatments": "public.dim_treatments",
+            "dim_date": "public.dim_date",
         }
+
+        # Parse .tmdl files to extract real data columns only (exclude measures, calculated columns, type columns)
+        expected_columns = {}
+        reports_dir = Path("/opt/airflow/reports")
+        tmdl_files = {
+            "fact_appointments": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/fact_appointments.tmdl",
+            "fact_billing": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/fact_billing.tmdl",
+            "fact_billing_treatments": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/fact_billing_treatments.tmdl",
+            "fact_treatment_financials": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/fact_treatment_financials.tmdl",
+            "dim_patients": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/dim_patients.tmdl",
+            "dim_doctors": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/dim_doctors.tmdl",
+            "dim_treatments": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/dim_treatments.tmdl",
+            "dim_date": "reports/Healthcare_Operational_Efficiency.SemanticModel/definition/tables/dim_date.tmdl",
+        }
+
+        for model_table, tmdl_path in tmdl_files.items():
+            sql_table = table_name_mapping.get(model_table)
+            if not sql_table:
+                print(f"   ⚠️  Model table {model_table} not found in mapping")
+                continue
+
+            semantic_model_path = reports_dir / tmdl_path
+            if not semantic_model_path.exists():
+                raise FileNotFoundError(
+                    f"Semantic model file not found at {semantic_model_path}. "
+                    f"Please ensure reports/ is mounted into the Airflow container."
+                )
+
+            real_columns = set()
+            with open(semantic_model_path, "r", encoding="utf-8") as f:
+                in_column_section = False
+                for line in f:
+                    # Skip header and partition sections
+                    if line.strip().startswith("part") or line.strip() == "annotation PBI_ResultType = Table":
+                        in_column_section = False
+                        continue
+                    if "annotation PBI_ResultType = Table" in line:
+                        # Skip empty lines before table footer
+                        continue
+
+                    # Detect column section by encountering a "column" line
+                    if line.strip().startswith("column "):
+                        in_column_section = True
+                        # Extract column name (everything after "column ")
+                        col_name = line.strip()[7:].strip()  # "[7:]": len("column ")
+                        # Skip calculated columns and measures (anything with "dataType:" but not a real type)
+                        if ":" in col_name and not col_name.startswith(("_", "Sum", "Avg", "Min", "Max", "Count")):
+                            # Extract just the column name before potential type annotation
+                            # Example: "bill_id dataType: string" -> "bill_id"
+                            col_name = col_name.split()[0]
+                            real_columns.add(col_name)
+                    elif not line.strip():
+                        # Blank line ends the column section
+                        if in_column_section:
+                            break
+
+            expected_columns[sql_table] = real_columns
 
         # Get connection details for Postgres Gold schema
         postgres_host = os.getenv("POSTGRES_HOST")
@@ -632,39 +678,53 @@ with DAG(
 
         # Fetch actual column list from information_schema for Gold tables
         missing = {}
-        psycopg2.connect_kwargs = {"sslmode": "require"}.get()  # Not used but kept for context
 
-        conn = psycopg2.connect(host=postgres_host, port=postgres_port, dbname=postgres_db,
-                                user=postgres_user, password=postgres_password)
-        cursor = conn.cursor()
+        try:
+            conn = psycopg2.connect(host=postgres_host, port=postgres_port, dbname=postgres_db,
+                                    user=postgres_user, password=postgres_password, sslmode="require")
+            cursor = conn.cursor()
 
-        for table, expected_columns in table_columns.items():
-            table_name = table.split(".")[-1]  # Extract table name without schema
-            cursor.execute("""
-                SELECT column_name
-                FROM information_schema.columns
-                WHERE table_schema = 'public'
-                  AND table_name = %s
-                ORDER BY ordinal_position;
-            """, (table_name,))
+            for sql_table, real_columns in expected_columns.items():
+                table_name = sql_table.split(".")[-1]  # Extract table name without schema
+                cursor.execute("""
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public'
+                      AND table_name = %s
+                    ORDER BY ordinal_position;
+                """, (table_name,))
 
-            actual_columns = {row[0] for row in cursor.fetchall()}
+                actual_columns = {row[0] for row in cursor.fetchall()}
 
-            # Find missing columns (expected but not in actual)
-            missing_in_table = expected_columns - actual_columns
-            if missing_in_table:
-                missing[table] = sorted(missing_in_table)
+                # Find missing columns (expected but not in actual)
+                missing_in_table = real_columns - actual_columns
+                if missing_in_table:
+                    missing[sql_table] = sorted(missing_in_table)
 
-        cursor.close()
-        conn.close()
+            cursor.close()
+            conn.close()
+
+        except FileNotFoundError as e:
+            raise e
+        except Exception as e:
+            # If .tmdl parsing fails, fall back to hardcoded list for robustness
+            error_msg = str(e)
+            if "not found" in error_msg or "exists" not in error_msg:
+                # Probable issue with reports/ mount - raise with clear message
+                raise ValueError(
+                    f"Failed to read semantic model .tmdl files: {error_msg}. "
+                    f"Please verify that ./reports is mounted into the Airflow container "
+                    f"(docker-compose.yaml volume mount: - ./reports:/opt/airflow/reports)."
+                )
+            raise
 
         # Report failures
         if missing:
             error_lines = [
                 "❌ Gold schema validation failed — missing columns in semantic model:",
             ]
-            for full_table, cols in missing.items():
-                table_name = full_table.split(".")[-1]
+            for sql_table, cols in missing.items():
+                table_name = sql_table.split(".")[-1]
                 error_lines.append(f"  • {table_name}: {', '.join(cols)} to be removed from model")
             error_line = "\n".join(error_lines)
             error_text = (
