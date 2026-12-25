@@ -576,6 +576,111 @@ with DAG(
         bash_command="python /opt/airflow/scripts/07_iceberg_maintenance.py",
     )
 
+    def _validate_gold_columns():
+        """
+        Verify the Power BI semantic model column requirements match the Gold tables in Postgres.
+        Fails with a clear message naming every missing column and table.
+
+        Meant to be run immediately before power_bi_refresh. The failure it catches is the
+        one that broke the refresh on Dec 24: the model still selected date_of_birth after
+        Step 8 removed it, and the refresh failed with an opaque error instead of naming
+        the missing column.
+        """
+        print("🔍 Validating Gold schema against semantic model definitions...")
+
+        # Define the expected columns from each semantic model table (no trailing space).
+        # Filters: exclude measures and calculated columns, real data columns only.
+        # SKIPS date_key/date_timestamp type columns since the semantic model uses date_key.
+        table_columns = {
+            "public.fact_appointments": {
+                "appointment_id", "patient_id", "doctor_id",
+                "appointment_timestamp", "appointment_status", "is_noshow", "reason_for_visit"
+            },
+            "public.fact_billing": {
+                "bill_id", "patient_id", "treatment_id", "doctor_id",
+                "payment_method", "payment_status", "billed_amount", "billing_status", "is_paid"
+            },
+            "public.fact_billing_treatments": {
+                "bill_id", "patient_id", "treatment_id", "appointment_id", "doctor_id",
+                "payment_method", "payment_status", "billed_amount", "is_paid"
+            },
+            "public.fact_treatment_financials": {
+                "treatment_id", "appointment_id", "patient_id", "doctor_id",
+                "treatment_type", "bill_count", "total_billed_amount", "treatment_cost", "revenue_variance"
+            },
+            # Include standard dimensions for honest testing
+            "public.dim_patients": {"patient_id", "first_name", "last_name", "birth_year", "contact_field"},
+            "public.dim_doctors": {"doctor_id", "first_name", "last_name", "specialty"},
+            "public.dim_treatments": {"treatment_id", "treatment_name", "treatment_type"},
+            "public.dim_date": {"date_key", "date", "month", "quarter", "year"},
+        }
+
+        # Get connection details for Postgres Gold schema
+        postgres_host = os.getenv("POSTGRES_HOST")
+        postgres_port = os.getenv("POSTGRES_PORT", "5432")
+        postgres_db = os.getenv("POSTGRES_DB")
+        postgres_user = os.getenv("POSTGRES_USER")
+        postgres_password = os.getenv("POSTGRES_PASSWORD")
+
+        if not all([postgres_host, postgres_db, postgres_user, postgres_password]):
+            raise ValueError(
+                "Postgres Gold schema validation skipped: "
+                "POWERBI_TENANT_ID, CLIENT_ID, DATASET_ID, WORKSPACE_ID, "
+                "POWERBI_REFRESH_TOKEN, POSTGRES_HOST, POSTGRES_PORT, POSTGRES_DB, "
+                "POSTGRES_USER, POSTGRES_PASSWORD are required."
+            )
+
+        # Fetch actual column list from information_schema for Gold tables
+        missing = {}
+        psycopg2.connect_kwargs = {"sslmode": "require"}.get()  # Not used but kept for context
+
+        conn = psycopg2.connect(host=postgres_host, port=postgres_port, dbname=postgres_db,
+                                user=postgres_user, password=postgres_password)
+        cursor = conn.cursor()
+
+        for table, expected_columns in table_columns.items():
+            table_name = table.split(".")[-1]  # Extract table name without schema
+            cursor.execute("""
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = %s
+                ORDER BY ordinal_position;
+            """, (table_name,))
+
+            actual_columns = {row[0] for row in cursor.fetchall()}
+
+            # Find missing columns (expected but not in actual)
+            missing_in_table = expected_columns - actual_columns
+            if missing_in_table:
+                missing[table] = sorted(missing_in_table)
+
+        cursor.close()
+        conn.close()
+
+        # Report failures
+        if missing:
+            error_lines = [
+                "❌ Gold schema validation failed — missing columns in semantic model:",
+            ]
+            for full_table, cols in missing.items():
+                table_name = full_table.split(".")[-1]
+                error_lines.append(f"  • {table_name}: {', '.join(cols)} to be removed from model")
+            error_line = "\n".join(error_lines)
+            error_text = (
+                "The semantic model references columns that no longer exist in the Gold tables. "
+                "Please remove these columns from the semantic model definition before refreshing."
+            )
+            raise ValueError(f"{error_line}\n\n{error_text}")
+
+        print("✅ Gold schema validation passed — all semantic model columns present in tables")
+
+    # Task 7a: Power BI Gold Schema Column Guard
+    t7a_gold_column_guard = PythonOperator(
+        task_id="validate_gold_columns",
+        python_callable=_validate_gold_columns,
+    )
+
     # Task 7: Power BI Refresh Trigger
     t7_power_bi_refresh = PythonOperator(
         task_id="power_bi_refresh",
@@ -592,5 +697,6 @@ with DAG(
         >> t4_gold_transformations
         >> t5_reconciliation_checks
         >> t6_iceberg_maintenance
+        >> t7a_gold_column_guard
         >> t7_power_bi_refresh
     )
