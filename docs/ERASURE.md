@@ -26,11 +26,19 @@ never wired into `dags/hmd_medallion_etl_pipeline.py`. The helper script is
    rows hold the old and new values of `first_name`, `last_name`, `email`, `address` and
    `insurance_number`, so they are deleted with `table_name = 'patients'` and
    `key_value = <patient_id>`.
-4. **Gold sentinel member** — delete the row from `lakehouse.gold.dim_patients` and point
-   fact rows at the sentinel `patient_id = '-1'` (`fact_appointments`, `fact_treatments`,
-   `fact_billing`, `fact_billing_treatments`, `fact_treatment_financials`). Facts keep their
-   money and lose the patient identity. Publish the corrected Gold tables to Neon on the next
-   normal run (or re-run the Gold script).
+4. **Gold rewrite and Neon publish** — delete the row from `lakehouse.gold.dim_patients` and
+   point fact rows at the placeholder `patient_id = '-1'` (`fact_appointments`,
+   `fact_treatments`, `fact_billing`, `fact_billing_treatments`,
+   `fact_treatment_financials`). Facts keep their money and lose the patient identity.
+   `'-1'` is not a member of `dim_patients`: no sentinel row is created, because that would
+   add a fake patient to the patient counts in the report. The fact rows with
+   `patient_id = '-1'` are intentional orphan dimension references.
+
+   The script publishes these changes to the Neon `public.*` serving tables immediately,
+   through the same `publish_to_neon_atomic` path the Gold script uses: the rewritten fact
+   rows are MERGEd into their serving tables, and the erased patient row is deleted from
+   `public.dim_patients`. A normal DAG run would not fix Neon, because Gold publishes only
+   keys in `silver._changed_keys`, and the erased keys never appear there.
 5. **Expire snapshots** — run
    `python scripts/07_iceberg_maintenance.py --older-than-days 0` so time travel cannot
    resurrect the erased row, then confirm the snapshots are gone.
@@ -43,8 +51,10 @@ python scripts/09_erase_patient.py <patient_id>
 python scripts/07_iceberg_maintenance.py --older-than-days 0
 ```
 
-The script runs with the normal lakehouse environment (`ICEBERG_*`, `MINIO_*`). It prints the
-maintenance command to run next.
+The script runs with the normal lakehouse environment (`ICEBERG_*`, `MINIO_*`, `NEON_*`).
+It updates Gold Iceberg and the Neon serving tables in the same run, and prints the
+maintenance command to run next. If the Neon publish fails, the script raises an error;
+fix the connection before you expire snapshots.
 
 ## Access separation
 
