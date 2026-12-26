@@ -33,7 +33,7 @@ never read as a source (see `lakehouse_io.SOURCE_MAPPING`).
 | `address` | text | PII — dropped from Gold (BR-32) |
 | `email` | text | PII — nulled in Gold (BR-32) |
 | `insurance_provider` | text | Retained (analytical attribute) |
-| `insurance_number` | text | PII — SHA-256 hashed in Gold (BR-32) |
+| `insurance_number` | text | PII — dropped from Gold; stays in Bronze/Silver only (BR-32) |
 | `registration_date` | date | Reference date for `age` (BR-05) |
 | `updated_at` | timestamptz | **Added by migration 001**; incremental watermark (BR-23) |
 
@@ -303,7 +303,7 @@ PostgreSQL connector (`pNeonServer`, `pNeonDatabase`).
 | Class | Columns | Where it may live |
 |---|---|---|
 | Direct identifier | `first_name`, `last_name`, `email`, `contact_number`, `phone_number`, `address`, `insurance_number`, `date_of_birth` (Bronze and Silver only) | `raw.*`, Bronze, Silver (restricted layers) |
-| Pseudonymised | `insurance_number` → SHA-256 | Gold (`dim_patients`, when present) |
+| Not in Gold | `insurance_number` (dropped from Gold; `dim_patients` does not select it) | — |
 | Redacted | names → `REDACTED`, e-mail → `NULL` | Gold |
 | Key only | `patient_id`, `doctor_id` | Gold, Power BI |
 | Non-identifying | `gender`, `birth_year`, `age`, `age_group`, dates, branch, specialization, money | Gold, Power BI |

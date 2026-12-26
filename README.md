@@ -262,17 +262,22 @@ The source tables carry `updated_at timestamptz` (added by `scripts/migrations/0
 
 ## Orchestration
 
-The Airflow DAG runs seven sequential tasks (executed by Celery workers via Redis), each gating the next on success:
+The Airflow DAG runs eight sequential tasks (executed by Celery workers via Redis), each gating the next on success:
 
 1. **`pre_run_check`** — live connectivity check against Neon, MinIO health endpoint, target bucket, and the Iceberg REST catalog (`/v1/config`)
 2. **`pyspark_extraction`** — Bronze ingestion (`lakehouse.bronze.*`)
 3. **`data_quality_rules`** — Silver DQ Gateway (`lakehouse.silver.*`)
-4. **`gold_transformations`** — star schema build (`lakehouse.gold.*` + atomic Neon publish)
-5. **`reconciliation_checks`** — end-to-end key-level & financial reconciliation (fails the run on any mismatch)
+4. **`gold_transformations`** — star schema build (`lakehouse.gold.*` + incremental Neon publish)
+5. **`reconciliation_checks`** — end-to-end key-level, value-level & financial reconciliation (fails the run on any mismatch)
 6. **`iceberg_maintenance`** — `rewrite_data_files` + `expire_snapshots` across bronze/silver/gold
-7. **`power_bi_refresh`** — triggers a Power BI Service dataset refresh via the REST API
+7. **`validate_gold_columns`** — checks that every semantic-model table and column exists in the Neon `public` Gold serving tables before the refresh
+8. **`power_bi_refresh`** — triggers a Power BI Service dataset refresh via the REST API
 
 A failure at any stage blocks every task downstream — a broken pipeline never silently reports success.
+
+The column guard fails closed: if a model table or column is absent from Gold, or the model
+TMDL files cannot be read, the run stops at `validate_gold_columns` and `power_bi_refresh`
+does not start. A partial model is never published.
 
 ## Power BI Dashboard
 
@@ -330,7 +335,7 @@ The automated refresh runs as the **dataset owner** using delegated auth (see Ge
 `04_reconciliation_checks.py` runs as the final gate before any BI refresh, and independently re-verifies (not just trusts) the entire pipeline:
 
 - **Bronze → Silver**: key-level accounting — every business key in the latest Bronze snapshot must be in Silver, or quarantined; row counts and money must balance against that key set
-- **Silver → Gold**: row counts, key parity and financial sums must match exactly (zero tolerance — this join is lossless by construction)
+- **Silver → Gold**: row counts, key parity, per-key value checksums of the copied business columns (so a corrupted non-monetary value fails with the mismatching keys named) and financial sums must match exactly (zero tolerance — this join is lossless by construction)
 - **Formula sanity**: `SUM(revenue_variance)` is independently recomputed as `SUM(billed_amount) - SUM(treatment_cost)` and compared against the stored value
 
 Any mismatch fails the Airflow task immediately, rather than allowing a silently incomplete dataset to reach the dashboard.
