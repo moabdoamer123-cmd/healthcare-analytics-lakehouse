@@ -340,7 +340,19 @@ def table_columns(spark, namespace, name):
 
 
 def table_names(spark, namespace):
-    rows = spark.sql(f"SHOW TABLES IN {CATALOG}.{namespace}").collect()
+    """Table names in a namespace; an uncreated namespace simply has none.
+
+    On a fresh catalog ``SHOW TABLES IN`` raises NoSuchNamespaceException, which
+    made callers that probe the lakehouse before the first DAG run fail instead
+    of seeing an empty namespace. Anything other than a missing namespace still
+    propagates.
+    """
+    try:
+        rows = spark.sql(f"SHOW TABLES IN {CATALOG}.{namespace}").collect()
+    except Exception as exc:
+        if "Namespace does not exist" in str(exc) or "NoSuchNamespaceException" in type(exc).__name__:
+            return []
+        raise
     return [row["tableName"] for row in rows]
 
 

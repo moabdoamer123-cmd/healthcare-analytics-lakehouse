@@ -11,3 +11,97 @@ jobs:
         with: { distribution: temurin, java-version: "17" }
       - run: pip install pyspark==3.5.0 psycopg2-binary requests python-dotenv minio boto3 pytest
       - run: pytest -m "not integration"
+
+  # Required status check on main. Starts the storage layer the integration
+  # suite talks to - postgres, redis, MinIO and the Iceberg REST catalog - and
+  # runs the integration tests against it.
+  #
+  # It deliberately does not build or start the Airflow services (airflow-init,
+  # webserver, scheduler, worker): airflow-init starts on a clean runner and
+  # never exits, which used to hold this job until its 45-minute limit. That is
+  # a separate, still-open defect.
+  #
+  # Honest limitation: a green run proves the storage layer comes up clean on a
+  # fresh runner. It does NOT prove the whole stack starts. No doc may claim
+  # otherwise until airflow-init is fixed.
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.10" }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - name: Write local CI .env (never committed)
+        run: |
+          FERNET_KEY=$(python -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())")
+          cat > .env <<EOF
+          NEON_HOST=127.0.0.1
+          NEON_PORT=5432
+          NEON_DB=ci-neon
+          NEON_USER=ci-neon
+          NEON_PASSWORD=ci-neon
+          MINIO_ENDPOINT=http://minio:9000
+          MINIO_ACCESS_KEY=ci-minio
+          MINIO_SECRET_KEY=ci-minio-secret
+          MINIO_BUCKET=hmd-lakehouse
+          ICEBERG_CATALOG=lakehouse
+          ICEBERG_REST_URI=http://iceberg-rest:8181
+          ICEBERG_WAREHOUSE=s3://hmd-lakehouse/warehouse
+          POSTGRES_USER=airflow
+          POSTGRES_PASSWORD=airflow
+          POSTGRES_DB=airflow
+          AIRFLOW_ADMIN_USERNAME=admin
+          AIRFLOW_ADMIN_PASSWORD=admin
+          AIRFLOW_FERNET_KEY=$FERNET_KEY
+          AIRFLOW_PORT=8082
+          SMTP_HOST=
+          SMTP_USER=
+          SMTP_PASSWORD=
+          SMTP_PORT=
+          SMTP_MAIL_FROM=
+          POWERBI_TENANT_ID=
+          POWERBI_CLIENT_ID=
+          POWERBI_DATASET_ID=
+          POWERBI_WORKSPACE_ID=
+          POWERBI_REFRESH_TOKEN=
+          POWERBI_USERNAME=
+          POWERBI_PASSWORD=
+          POWERBI_CLIENT_SECRET=
+          EOF
+      - name: Start the storage services
+        run: docker compose up -d postgres redis minio iceberg-rest
+      - name: Wait for MinIO and the Iceberg REST catalog
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8181/v1/config >/dev/null \
+              && curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "MinIO or Iceberg REST catalog did not become ready"
+          docker compose ps
+          exit 1
+      - run: pip install pyspark==3.5.0 psycopg2-binary requests python-dotenv minio boto3 pytest
+      - name: Create the warehouse bucket
+        run: |
+          python - <<'PY'
+          import boto3
+          s3 = boto3.client(
+              "s3",
+              endpoint_url="http://localhost:9000",
+              aws_access_key_id="ci-minio",
+              aws_secret_access_key="ci-minio-secret",
+          )
+          try:
+              s3.head_bucket(Bucket="hmd-lakehouse")
+          except Exception:
+              s3.create_bucket(Bucket="hmd-lakehouse")
+          PY
+      - name: Run integration tests against the live stack
+        run: pytest -m integration -v
+      - name: Stop the compose stack
+        if: always()
+        run: docker compose down -v

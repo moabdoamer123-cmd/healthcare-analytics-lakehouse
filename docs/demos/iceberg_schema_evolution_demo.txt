@@ -1,0 +1,89 @@
+   ✅ Iceberg namespaces ready: lakehouse.bronze, lakehouse.silver, lakehouse.gold
+==========================================================================
+Apache Iceberg schema evolution — Healthcare Analytics Lakehouse
+==========================================================================
+Catalog:   lakehouse
+Warehouse: s3://hmd-lakehouse/warehouse
+Demo table: lakehouse.silver._schema_evolution_demo  (dropped at the end)
+
+==========================================================================
+STEP 1: create the table and write two rows
+==========================================================================
+
+Schema of lakehouse.silver._schema_evolution_demo:
++--------+---------+
+|col_name|data_type|
++--------+---------+
+|demo_id |int      |
+|label   |string   |
++--------+---------+
+
+   ✅ snapshot 6662002833166192073 created
+
+==========================================================================
+STEP 2: ALTER TABLE ... ADD COLUMN (metadata-only, no rewrite)
+==========================================================================
+
+Schema of lakehouse.silver._schema_evolution_demo:
++--------+---------+
+|col_name|data_type|
++--------+---------+
+|demo_id |int      |
+|label   |string   |
+|note    |string   |
++--------+---------+
+
+   ✅ the new column is visible in the current schema
+
+==========================================================================
+STEP 3: safe type promotion (INT -> BIGINT)
+==========================================================================
+
+Schema of lakehouse.silver._schema_evolution_demo:
++--------+---------+
+|col_name|data_type|
++--------+---------+
+|demo_id |bigint   |
+|label   |string   |
+|note    |string   |
++--------+---------+
+
+   ✅ new snapshot 4280148660930936995 written
+
+==========================================================================
+STEP 4: the OLD snapshot keeps its own schema and rows
+==========================================================================
+   columns at snapshot 6662002833166192073: ['demo_id', 'label']
+   rows at snapshot 6662002833166192073:    2
+   ✅ the pre-change snapshot shows no `note` column (schema is per snapshot)
+   ✅ the pre-change snapshot still returns its 2 rows
+
+==========================================================================
+STEP 5: the CURRENT table carries the evolved schema
+==========================================================================
+   current columns: ['demo_id', 'label', 'note']
+   current rows:    3
++-------+------+----------+
+|demo_id|label |note      |
++-------+------+----------+
+|1      |before|NULL      |
+|2      |before|NULL      |
+|3      |after |new column|
++-------+------+----------+
+
+   ✅ the current table exposes the evolved schema
+   ✅ the append added exactly one row
+
+==========================================================================
+DEMO SUMMARY
+==========================================================================
+Additive change:   ALTER TABLE <t> ADD COLUMN <c> <type>      (no rewrite)
+Type promotion:    ALTER TABLE <t> ALTER COLUMN <c> TYPE BIGINT
+Old data:          SELECT * FROM <t> VERSION AS OF <snapshot_id>
+Rollback:          Iceberg keeps the previous metadata and data files;
+                   a new snapshot can be written from an old one, and
+                   nothing is deleted before expire_snapshots.
+==========================================================================
+
+🧹 dropped demo table lakehouse.silver._schema_evolution_demo
+Spark session closed.

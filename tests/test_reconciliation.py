@@ -179,6 +179,79 @@ class TestSilverToGold:
         ]
 
 
+class TestValueParity:
+    """Step 1: a corrupted non-monetary value must fail the parity check."""
+
+    COLUMNS = (
+        ("patient_id", "patient_id"),
+        ("doctor_id", "doctor_id"),
+        ("appointment_date", "date_key"),
+        ("appointment_timestamp", "appointment_timestamp"),
+        ("status", "appointment_status"),
+        ("is_noshow", "is_noshow"),
+    )
+
+    def _silver(self, spark, rows):
+        return spark.createDataFrame(
+            rows,
+            ["appointment_id", "patient_id", "doctor_id", "appointment_date",
+             "appointment_timestamp", "status", "is_noshow"],
+        )
+
+    def _gold(self, spark, rows):
+        return spark.createDataFrame(
+            rows,
+            ["appointment_id", "patient_id", "doctor_id", "date_key",
+             "appointment_timestamp", "appointment_status", "is_noshow"],
+        )
+
+    def test_matching_values_pass(self, reconciliation, catalog, monkeypatch, spark):
+        rows = [
+            ("A1", "P1", "D1", "2026-01-02", "2026-01-02 09:00:00", "Completed", False),
+            ("A2", "P2", "D2", "2026-01-03", "2026-01-03 10:30:00", "Cancelled", True),
+        ]
+        catalog.register(reconciliation.lh.SILVER, "appointments", self._silver(spark, rows))
+        catalog.register(reconciliation.lh.GOLD, "fact_appointments", self._gold(spark, rows))
+        catalog.install(monkeypatch, reconciliation)
+
+        mismatched = reconciliation.silver_to_gold_value_parity_check(
+            spark, "appointments", "fact_appointments", "appointment_id", "appointment_id",
+            self.COLUMNS,
+        )
+
+        assert mismatched == []
+        assert reconciliation.CHECKS_FAILED == []
+
+    def test_corrupted_business_value_fails_and_names_the_key(
+        self, reconciliation, catalog, monkeypatch, spark, capsys
+    ):
+        silver_rows = [
+            ("A1", "P1", "D1", "2026-01-02", "2026-01-02 09:00:00", "Completed", False),
+            ("A2", "P2", "D2", "2026-01-03", "2026-01-03 10:30:00", "Cancelled", True),
+        ]
+        # Same keys, same row count, same money: only A2's status is corrupted.
+        gold_rows = [
+            ("A1", "P1", "D1", "2026-01-02", "2026-01-02 09:00:00", "Completed", False),
+            ("A2", "P2", "D2", "2026-01-03", "2026-01-03 10:30:00", "Completed", True),
+        ]
+        catalog.register(reconciliation.lh.SILVER, "appointments", self._silver(spark, silver_rows))
+        catalog.register(reconciliation.lh.GOLD, "fact_appointments", self._gold(spark, gold_rows))
+        catalog.install(monkeypatch, reconciliation)
+
+        mismatched = reconciliation.silver_to_gold_value_parity_check(
+            spark, "appointments", "fact_appointments", "appointment_id", "appointment_id",
+            self.COLUMNS,
+        )
+
+        assert mismatched == ["A2"]
+        assert reconciliation.CHECKS_FAILED == [
+            "Value parity [Silver.appointments -> Gold.fact_appointments]"
+        ]
+        output = capsys.readouterr().out
+        assert "FAIL Value parity [Silver.appointments -> Gold.fact_appointments]" in output
+        assert "A2" in output
+
+
 class TestGoldStructure:
     def test_all_nine_gold_tables_present(self, reconciliation, catalog, monkeypatch, spark):
         expected = [

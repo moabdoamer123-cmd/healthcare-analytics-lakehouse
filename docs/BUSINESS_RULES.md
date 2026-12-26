@@ -95,7 +95,7 @@ Layer reminders:
 
 | ID | Rule | Enforced in |
 |---|---|---|
-| **BR-32** | Raw identifiers stay in Bronze and Silver (restricted layers). Analytical Gold carries no names, e-mail, phone, address or insurance number: names are redacted and e-mail is nulled by `mask_sensitive_data`. `insurance_number` never reaches Gold (it is not selected), so the SHA-256 step is not what protects it. | `mask_sensitive_data` |
+| **BR-32** | Raw identifiers stay in Bronze and Silver (restricted layers). Analytical Gold carries no names, e-mail, phone, address, insurance number or free-text `reason_for_visit`: names are redacted and e-mail is nulled by `mask_sensitive_data`, and `reason_for_visit` is not selected into `fact_appointments`. `insurance_number` never reaches Gold (it is not selected), so the SHA-256 step is not what protects it. | `mask_sensitive_data`, `03_gold_transformation.py` |
 | **BR-33** | Age, gender, birth year, branch, dates and money remain available for analysis — anonymisation removes identity, not the analytical grain. | `03_gold_transformation.py` |
 | **BR-36** | An erasure request follows the manual runbook `docs/ERASURE.md` (script `scripts/09_erase_patient.py`), not a DAG task: identity is removed from Bronze, Silver (including the patient's rows in `silver._change_log`, which hold old and new PII values) and `dim_patients`, fact rows keep money with `patient_id = '-1'`, and snapshots are expired so time travel cannot restore the row. | `docs/ERASURE.md`, `scripts/09_erase_patient.py` |
 

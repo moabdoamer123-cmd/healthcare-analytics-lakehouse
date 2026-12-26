@@ -46,6 +46,18 @@ python scripts/07_iceberg_maintenance.py --older-than-days 0
 The script runs with the normal lakehouse environment (`ICEBERG_*`, `MINIO_*`). It prints the
 maintenance command to run next.
 
+## Access separation
+
+Erasure does not remove read access to the other layers. Separation is enforced at the
+credential level, not by this repository: the one Neon credential can read `raw.*` and
+`public.*`, and the one MinIO / Iceberg REST credential can read `bronze`, `silver`,
+`gold` and the quarantine tables.
+
+Real separation would need a restricted Neon role for the serving layer with `USAGE` and
+`SELECT` on `public.*` only (no `raw` schema access) and a separate Power BI login, plus
+separate MinIO keys and Iceberg REST catalog authorization per layer. Do not claim
+per-layer isolation until those credentials and policies exist.
+
 ## What is irreversible
 
 - **Snapshot expiration is irreversible.** `--older-than-days 0` drops the old snapshots and

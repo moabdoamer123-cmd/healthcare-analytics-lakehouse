@@ -94,7 +94,7 @@ healthcare-analytics-lakehouse/
 │   ├── powerbi_refresh_schedule.py      # Show / enable / disable the Power BI scheduled refresh
 │   ├── migrations/                       # raw.* watermark column + trigger
 ├── tests/                                # pytest suite (unit + integration markers)
-├── docs/                                 # Data dictionary + centralized business rules
+├── docs/                                 # Data dictionary, business rules, recorded Iceberg demos
 ├── reports/                              # Power BI Project (.pbip) — semantic model + report
 ├── assets/                               # README screenshots
 ├── docker-compose.yaml
@@ -197,6 +197,9 @@ Other flags: `--target-file-size-bytes` (compaction target, default 128 MiB), `-
 | Snapshot history | `SELECT * FROM lakehouse.silver.appointments.snapshots` / `.history` |
 | Schema evolution | `ALTER TABLE lakehouse.silver.appointments ADD COLUMN ...` |
 
+Recorded demo output: [`docs/demos/iceberg_time_travel_demo.txt`](docs/demos/iceberg_time_travel_demo.txt)
+(6 snapshots, snapshot ids, and a `VERSION AS OF` read returning the older rows).
+
 ### Schema evolution
 
 `scripts/08_iceberg_schema_evolution_demo.py` proves the evolution path on a throwaway table (`lakehouse.silver._schema_evolution_demo`, dropped at the end): it writes two rows, runs `ALTER TABLE ... ADD COLUMN`, promotes `INT` → `BIGINT`, then reads the **pre-change snapshot** (which still has its old schema and rows) next to the current table (which has the new column, `NULL` on the old rows). Both operations are metadata-only — no data rewrite, no snapshot invalidation:
@@ -204,6 +207,10 @@ Other flags: `--target-file-size-bytes` (compaction target, default 128 MiB), `-
 ```bash
 python /opt/airflow/scripts/08_iceberg_schema_evolution_demo.py
 ```
+
+Recorded demo output: [`docs/demos/iceberg_schema_evolution_demo.txt`](docs/demos/iceberg_schema_evolution_demo.txt)
+(before/after `ALTER TABLE ... ADD COLUMN`, the old snapshot still readable with its
+2 rows and old schema).
 
 The pipeline itself relies on the same mechanism: `lh.upsert_table` compares the DataFrame schema with the live table and rebuilds once when a column was added or removed, then resumes `MERGE INTO` on the next run.
 
@@ -219,7 +226,7 @@ The pipeline itself relies on the same mechanism: `lh.upsert_table` compares the
 | `dim_doctors` | dimension | one row per doctor (`specialization`, `hospital_branch`, `experience_level`) |
 | `dim_treatments` | dimension | one row per treatment — descriptive only (**no `cost`**; treatment money lives in the facts) |
 | `dim_date` | dimension | one row per calendar day |
-| `fact_appointments` | fact | one row per appointment (`appointment_status`, `is_noshow`, `reason_for_visit`) |
+| `fact_appointments` | fact | one row per appointment (`appointment_status`, `is_noshow`) |
 | `fact_treatments` | fact | one row per treatment event (`treatment_cost`, `treatment_cost_status`, event date) |
 | `fact_billing` | fact | one row per bill (`billed_amount`, `payment_method`, `payment_status`, `is_paid`) |
 | `fact_billing_treatments` | fact | one row per bill (billed money only; treatment cost lives in `fact_treatment_financials`) |
@@ -234,7 +241,7 @@ Gold is written to Iceberg (`lakehouse.gold.<table>`) with `MERGE INTO` on each 
 - Gold reads `lakehouse.silver.*` directly — there is **no Parquet mirror** anymore, so only one version of the truth exists;
 - the first run creates the table; later runs MERGE only the keys this run touched (`silver._changed_keys` for the run id) and DELETE scoped keys that left the valid set;
 - a schema change (for example a column removed from a dimension) triggers a single full reload, then `MERGE INTO` resumes;
-- the Neon serving tables are published by loading `<table>__staging` first and then running `DROP` + `RENAME` in a single transaction, so Power BI never reads a half-written table.
+- the Neon serving tables are published incrementally: only the keys this run touched are staged in `<table>__staging` and `MERGE`d into the serving table; the first run (or a schema change) loads the full table and runs `DROP` + `RENAME` in a single transaction, so Power BI never reads a half-written table.
 
 ```sql
 -- time travel / snapshot inspection on the Gold layer
@@ -255,17 +262,22 @@ The source tables carry `updated_at timestamptz` (added by `scripts/migrations/0
 
 ## Orchestration
 
-The Airflow DAG runs seven sequential tasks (executed by Celery workers via Redis), each gating the next on success:
+The Airflow DAG runs eight sequential tasks (executed by Celery workers via Redis), each gating the next on success:
 
 1. **`pre_run_check`** — live connectivity check against Neon, MinIO health endpoint, target bucket, and the Iceberg REST catalog (`/v1/config`)
 2. **`pyspark_extraction`** — Bronze ingestion (`lakehouse.bronze.*`)
 3. **`data_quality_rules`** — Silver DQ Gateway (`lakehouse.silver.*`)
-4. **`gold_transformations`** — star schema build (`lakehouse.gold.*` + atomic Neon publish)
-5. **`reconciliation_checks`** — end-to-end key-level & financial reconciliation (fails the run on any mismatch)
+4. **`gold_transformations`** — star schema build (`lakehouse.gold.*` + incremental Neon publish)
+5. **`reconciliation_checks`** — end-to-end key-level, value-level & financial reconciliation (fails the run on any mismatch)
 6. **`iceberg_maintenance`** — `rewrite_data_files` + `expire_snapshots` across bronze/silver/gold
-7. **`power_bi_refresh`** — triggers a Power BI Service dataset refresh via the REST API
+7. **`validate_gold_columns`** — checks that every semantic-model table and column exists in the Neon `public` Gold serving tables before the refresh
+8. **`power_bi_refresh`** — triggers a Power BI Service dataset refresh via the REST API
 
 A failure at any stage blocks every task downstream — a broken pipeline never silently reports success.
+
+The column guard fails closed: if a model table or column is absent from Gold, or the model
+TMDL files cannot be read, the run stops at `validate_gold_columns` and `power_bi_refresh`
+does not start. A partial model is never published.
 
 ## Power BI Dashboard
 
@@ -323,7 +335,7 @@ The automated refresh runs as the **dataset owner** using delegated auth (see Ge
 `04_reconciliation_checks.py` runs as the final gate before any BI refresh, and independently re-verifies (not just trusts) the entire pipeline:
 
 - **Bronze → Silver**: key-level accounting — every business key in the latest Bronze snapshot must be in Silver, or quarantined; row counts and money must balance against that key set
-- **Silver → Gold**: row counts, key parity and financial sums must match exactly (zero tolerance — this join is lossless by construction)
+- **Silver → Gold**: row counts, key parity, per-key value checksums of the copied business columns (so a corrupted non-monetary value fails with the mismatching keys named) and financial sums must match exactly (zero tolerance — this join is lossless by construction)
 - **Formula sanity**: `SUM(revenue_variance)` is independently recomputed as `SUM(billed_amount) - SUM(treatment_cost)` and compared against the stored value
 
 Any mismatch fails the Airflow task immediately, rather than allowing a silently incomplete dataset to reach the dashboard.
@@ -336,7 +348,7 @@ Run the unit suite locally (no MinIO, Neon or Docker needed — local Spark only
 pytest -m "not integration"
 ```
 
-GitHub Actions runs the same command on every push and pull request (`.github/workflows/ci.yml`). Integration tests are marked `integration` and need the full stack.
+GitHub Actions runs the same command on every push and pull request (`.github/workflows/ci.yml`). Integration tests are marked `integration` and need the full stack: the CI `integration` job brings up the compose stack, creates the warehouse bucket and runs `pytest -m integration`. It is the required status check on `main`.
 
 ---
 
@@ -363,6 +375,20 @@ GitHub Actions runs the same command on every push and pull request (`.github/wo
 Bronze and Silver are never published: only Gold tables are written to Neon
 (`publish_to_neon_atomic` is called from the Gold script only). Nothing in this repository
 contains patient data; the dashboard screenshots show branch names, surrogate ids and money only.
+
+### Access separation
+
+Access separation is enforced at the credential level, not inside this repository: one Neon
+credential (`NEON_USER`) can read both `raw.*` (with PII) and `public.*` (serving), and one
+MinIO / Iceberg REST credential can read every layer (`bronze`, `silver`, `gold`) and the
+quarantine tables. The repo does not implement per-layer database roles, per-layer storage
+credentials or a separate Power BI serving login.
+
+Real separation would need a restricted Neon role for the serving layer with `USAGE` and
+`SELECT` on `public.*` only (no access to the `raw` schema) and a separate Power BI login;
+separate MinIO access keys and Iceberg REST catalog authorization per layer, so the serving
+path cannot read `raw.*`, Bronze, Silver or quarantine. Until those roles exist, do not treat
+the layers as isolated.
 
 ### Erasure
 
