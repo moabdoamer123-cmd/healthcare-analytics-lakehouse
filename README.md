@@ -348,7 +348,7 @@ Run the unit suite locally (no MinIO, Neon or Docker needed — local Spark only
 pytest -m "not integration"
 ```
 
-GitHub Actions runs the same command on every push and pull request (`.github/workflows/ci.yml`). Integration tests are marked `integration` and need the full stack.
+GitHub Actions runs the same command on every push and pull request (`.github/workflows/ci.yml`). Integration tests are marked `integration` and need the full stack: the CI `integration` job brings up the compose stack, creates the warehouse bucket and runs `pytest -m integration`. It is the required status check on `main`.
 
 ---
 
