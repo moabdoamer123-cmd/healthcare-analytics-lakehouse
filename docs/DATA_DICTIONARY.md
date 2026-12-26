@@ -33,7 +33,7 @@ never read as a source (see `lakehouse_io.SOURCE_MAPPING`).
 | `address` | text | PII — dropped from Gold (BR-32) |
 | `email` | text | PII — nulled in Gold (BR-32) |
 | `insurance_provider` | text | Retained (analytical attribute) |
-| `insurance_number` | text | PII — SHA-256 hashed in Gold (BR-32) |
+| `insurance_number` | text | PII — dropped from Gold; stays in Bronze/Silver only (BR-32) |
 | `registration_date` | date | Reference date for `age` (BR-05) |
 | `updated_at` | timestamptz | **Added by migration 001**; incremental watermark (BR-23) |
 
@@ -58,7 +58,7 @@ never read as a source (see `lakehouse_io.SOURCE_MAPPING`).
 | `appointment_date` | date | Future allowed only when `Scheduled` (BR-11) |
 | `appointment_time` | text | Padded to `HH:MM:SS` in Silver |
 | `status` | text | Normalised to the 4 allowed values (BR-10) |
-| `reason_for_visit` | text | Dimension attribute on `fact_appointments` |
+| `reason_for_visit` | text | Free text; kept in Bronze/Silver only, dropped from Gold (BR-32) |
 | `updated_at` | timestamptz | Watermark |
 
 ### `raw.treatments`
@@ -144,7 +144,7 @@ the derived ones.
 | `appointment_date` | date | Business date |
 | `appointment_time` | string | Padded `HH:MM:SS` |
 | `status` | string | One of the 4 canonical values (BR-10) |
-| `reason_for_visit` | string | Free text |
+| `reason_for_visit` | string | Free text; stays in Bronze/Silver, not selected into Gold (BR-32) |
 | `appointment_timestamp` | timestamp | `appointment_date` + `appointment_time` |
 | `is_noshow` | boolean | `status = 'No-Show'` (BR-12) |
 
@@ -244,8 +244,8 @@ dates.
 ### `fact_appointments` — one row per appointment
 
 `appointment_id`, `patient_id`, `doctor_id`, `date_key`,
-`appointment_timestamp`, `appointment_status`, `is_noshow`,
-`reason_for_visit`.
+`appointment_timestamp`, `appointment_status`, `is_noshow`.
+Free-text `reason_for_visit` is not included (BR-32).
 
 ### `fact_treatments` — one row per treatment event
 
@@ -291,17 +291,19 @@ This fact never carries treatment cost: cost and variance live in
 `public.dim_date`, `public.fact_appointments`, `public.fact_treatments`,
 `public.fact_billing`, `public.fact_billing_treatments`,
 `public.fact_treatment_financials` — same columns and grain as the Gold tables
-above. Published by a stage-then-swap (`<table>__staging` → `DROP` + `RENAME` in
-one transaction), so Power BI never reads a half-written table. Power BI reads
-this layer through the native PostgreSQL connector (`pNeonServer`,
-`pNeonDatabase`).
+above. Later runs publish only the keys the run touched: rows are staged in
+`<table>__staging` and `MERGE`d into the serving table, and touched keys that
+left Gold are deleted. The first run or a schema change uses stage-then-swap
+(`<table>__staging` → `DROP` + `RENAME` in one transaction), so Power BI never
+reads a half-written table. Power BI reads this layer through the native
+PostgreSQL connector (`pNeonServer`, `pNeonDatabase`).
 
 ## 7. PII classification
 
 | Class | Columns | Where it may live |
 |---|---|---|
 | Direct identifier | `first_name`, `last_name`, `email`, `contact_number`, `phone_number`, `address`, `insurance_number`, `date_of_birth` (Bronze and Silver only) | `raw.*`, Bronze, Silver (restricted layers) |
-| Pseudonymised | `insurance_number` → SHA-256 | Gold (`dim_patients`, when present) |
+| Not in Gold | `insurance_number` (dropped from Gold; `dim_patients` does not select it) | — |
 | Redacted | names → `REDACTED`, e-mail → `NULL` | Gold |
 | Key only | `patient_id`, `doctor_id` | Gold, Power BI |
 | Non-identifying | `gender`, `birth_year`, `age`, `age_group`, dates, branch, specialization, money | Gold, Power BI |

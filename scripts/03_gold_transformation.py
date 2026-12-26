@@ -10,7 +10,9 @@ One catalog for the whole project:
 Gold no longer keeps a Parquet mirror under s3://hmd-lakehouse/gold: every
 reader (reconciliation, validation, ad-hoc queries) reads the Iceberg table, so
 there is only one version of the truth. Neon/Postgres is still the Power BI
-serving copy and is published with the atomic stage-then-swap step.
+serving copy. The first run (or a schema change) uses the atomic
+stage-then-swap; later runs stage only the keys this run touched and MERGE
+them into the serving table.
 
 Design rules:
   * MERGE INTO on the business key instead of a full overwrite;
@@ -24,6 +26,7 @@ from pyspark.sql import functions as F
 from pyspark.sql.types import DecimalType
 
 import os
+import time
 
 try:
     # The Airflow image installs psycopg2-binary; a bare local machine may not.
@@ -147,34 +150,143 @@ def _neon_connect():
 
 
 # ==========================================================================
-# Stage-then-swap publish to Postgres.
-# The DataFrame is loaded into "<table>__staging" first; the final
-# DROP + RENAME runs in ONE transaction, so Power BI reads either the old
-# table or the new one - never a half-written state when the Iceberg write
-# succeeded but the Postgres write failed midway.
+# Publish to the Neon serving layer.
+#
+# First run (table absent) or a schema change: load "<table>__staging" and
+# run DROP + RENAME in ONE transaction, so Power BI never reads a half-written
+# table. Later runs: stage only the keys this run touched, remove scoped keys
+# that left the valid set, and MERGE the staged rows into the serving table.
 # ==========================================================================
-def publish_to_neon_atomic(df, table_name):
+def _serving_columns(conn, table_name):
+    """Columns of the existing serving table, or [] when the table is absent."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = %s "
+            "ORDER BY ordinal_position",
+            (table_name,),
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
+def _load_staging(df, staging_table, attempts=3):
+    """Load a DataFrame into the staging table through JDBC.
+
+    A pooled Neon connection can drop with EOFException during a burst of
+    staging writes, so a failed load is retried with a short backoff after
+    recreating the staging table.
+    """
+    for attempt in range(1, attempts + 1):
+        conn = _neon_connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f'DROP TABLE IF EXISTS "{staging_table}"')
+            conn.commit()
+        finally:
+            conn.close()
+
+        try:
+            (
+                df.write.mode("overwrite")
+                .option("truncate", "true")
+                .jdbc(NEON_JDBC_URL, staging_table, properties=NEON_WRITE_PROPERTIES)
+            )
+            return
+        except Exception:
+            if attempt == attempts:
+                raise
+            time.sleep(5 * attempt)
+
+
+def _serving_row_count(cur, table_name):
+    cur.execute(f'SELECT COUNT(*) FROM "{table_name}"')
+    return int(cur.fetchone()[0])
+
+
+def publish_to_neon_atomic(df, table_name, pk_col=None, stale_keys=None, full_df=None):
+    """Publish this run's Gold rows to the Neon serving table.
+
+    ``df`` holds the rows this run touched (the scoped delta). ``stale_keys``
+    are touched keys that no longer exist in Gold and must be deleted from the
+    serving table. ``full_df`` is the full Iceberg table, used only for the
+    first-run / schema-change stage-then-swap path.
+    """
     staging_table = f"{table_name}__staging"
+    pk_col = pk_col or GOLD_TABLE_SPECS[table_name]["pk"]
+    stale_keys = list(stale_keys or [])
 
     conn = _neon_connect()
     try:
-        with conn.cursor() as cur:
-            cur.execute(f'DROP TABLE IF EXISTS "{staging_table}"')
-        conn.commit()
+        serving_columns = _serving_columns(conn, table_name)
     finally:
         conn.close()
 
-    (
-        df.write.mode("overwrite")
-        .option("truncate", "true")
-        .jdbc(NEON_JDBC_URL, staging_table, properties=NEON_WRITE_PROPERTIES)
-    )
+    if not serving_columns or set(serving_columns) != set(df.columns):
+        # First run (table absent) or schema change: full stage-then-swap.
+        load_df = full_df if full_df is not None else df
+        staged_rows = load_df.count()
+        _load_staging(load_df, staging_table)
+
+        conn = _neon_connect()
+        try:
+            with conn.cursor() as cur:
+                served_before = (
+                    _serving_row_count(cur, table_name) if serving_columns else 0
+                )
+                cur.execute(f'DROP TABLE IF EXISTS "{table_name}"')
+                cur.execute(f'ALTER TABLE "{staging_table}" RENAME TO "{table_name}"')
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return {
+            "mode": "full_swap",
+            "staged_rows": staged_rows,
+            "deleted_rows": 0,
+            "merged_rows": staged_rows,
+            "served_before": served_before,
+            "served_after": staged_rows,
+        }
+
+    # Later runs: stage the delta, delete stale scoped keys, MERGE the delta.
+    staged_rows = df.count()
+    _load_staging(df, staging_table)
+
+    columns = list(df.columns)
+    update_cols = [c for c in columns if c != pk_col]
+    set_clause = ", ".join(f'"{c}" = s."{c}"' for c in update_cols)
+    insert_cols = ", ".join(f'"{c}"' for c in columns)
+    insert_values = ", ".join(f's."{c}"' for c in columns)
 
     conn = _neon_connect()
     try:
         with conn.cursor() as cur:
-            cur.execute(f'DROP TABLE IF EXISTS "{table_name}"')
-            cur.execute(f'ALTER TABLE "{staging_table}" RENAME TO "{table_name}"')
+            served_before = _serving_row_count(cur, table_name)
+            # Serving tables have no primary key, and Neon publishes updates
+            # through logical replication: without a replica identity, DELETE
+            # and MERGE fail with ObjectNotInPrerequisiteState.
+            cur.execute(f'ALTER TABLE "{table_name}" REPLICA IDENTITY FULL')
+            deleted_rows = 0
+            if stale_keys:
+                cur.execute(
+                    f'DELETE FROM "{table_name}" WHERE "{pk_col}"::text = ANY(%s)',
+                    (stale_keys,),
+                )
+                deleted_rows = cur.rowcount
+            cur.execute(
+                f"""
+                MERGE INTO "{table_name}" AS t
+                USING "{staging_table}" AS s
+                ON t."{pk_col}" = s."{pk_col}"
+                WHEN MATCHED THEN UPDATE SET {set_clause}
+                WHEN NOT MATCHED THEN INSERT ({insert_cols}) VALUES ({insert_values})
+                """
+            )
+            merged_rows = cur.rowcount
+            cur.execute(f'DROP TABLE IF EXISTS "{staging_table}"')
+            served_after = _serving_row_count(cur, table_name)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -182,11 +294,20 @@ def publish_to_neon_atomic(df, table_name):
     finally:
         conn.close()
 
+    return {
+        "mode": "incremental_merge",
+        "staged_rows": staged_rows,
+        "deleted_rows": deleted_rows,
+        "merged_rows": merged_rows,
+        "served_before": served_before,
+        "served_after": served_after,
+    }
+
 
 def write_gold_table(df, table_name, delete_scope_df=None):
     """
     One Gold sink, one write path: the Iceberg table is the system of record,
-    Neon is the Power BI serving copy published atomically afterwards.
+    Neon is the Power BI serving copy updated with the same scoped delta.
     """
     pk_col = GOLD_TABLE_SPECS[table_name]["pk"]
 
@@ -200,14 +321,202 @@ def write_gold_table(df, table_name, delete_scope_df=None):
         spark, df, lh.GOLD, table_name, pk_col, delete_scope_df=delete_scope_df
     )
 
-    # Publish the whole Gold table, not the delta of this run.
-    publish_to_neon_atomic(spark.table(lh.qualified(lh.GOLD, table_name)), table_name)
+    # Keys in this run's scope that left Gold (pruned in Silver / quarantine)
+    # must be removed from the serving table as well.
+    stale_keys = []
+    if delete_scope_df is not None:
+        stale_keys = [
+            row["_key"]
+            for row in (
+                delete_scope_df.select(F.col("_key").cast("string").alias("_key"))
+                .distinct()
+                .join(
+                    df.select(F.col(pk_col).cast("string").alias("_key")).distinct(),
+                    "_key",
+                    "left_anti",
+                )
+                .collect()
+            )
+        ]
+
+    full_table = spark.table(lh.qualified(lh.GOLD, table_name))
+    publish_stats = publish_to_neon_atomic(
+        df, table_name, pk_col=pk_col, stale_keys=stale_keys, full_df=full_table
+    )
 
     print(
         f"   OK {table_name}: {row_count} rows | "
-        f"{lh.qualified(lh.GOLD, table_name)}: {iceberg_action} | Neon swapped atomically"
+        f"{lh.qualified(lh.GOLD, table_name)}: {iceberg_action} | "
+        f"Neon {publish_stats['mode']} staged={publish_stats['staged_rows']} "
+        f"deleted={publish_stats['deleted_rows']} merged={publish_stats['merged_rows']} "
+        f"served {publish_stats['served_before']}->{publish_stats['served_after']}"
     )
     df.unpersist()
+
+
+def appointment_dimension_lookup(appointments):
+    """Patient/doctor references for the fact tables.
+
+    Built from the FULL Silver appointments table, never from the run-scoped
+    ``df_appointments``: a treatment or billing change whose appointment did
+    not change this run must still resolve its existing patient_id/doctor_id,
+    otherwise the scoped MERGE overwrites them with NULL.
+    """
+    return appointments.select(
+        F.col("appointment_id").alias("_appt_id"),
+        F.col("patient_id").alias("_appt_patient_id"),
+        F.col("doctor_id").alias("_appt_doctor_id"),
+    )
+
+
+def build_fact_treatments(df_treatments, appointments):
+    lookup = appointment_dimension_lookup(appointments)
+    return (
+        df_treatments.alias("trt")
+        .join(
+            lookup,
+            F.col("trt.appointment_id") == F.col("_appt_id"),
+            "left",
+        )
+        .select(
+            F.col("trt.treatment_id"),
+            F.col("trt.appointment_id"),
+            F.col("_appt_patient_id").alias("patient_id"),
+            F.col("_appt_doctor_id").alias("doctor_id"),
+            F.col("trt.treatment_type"),
+            F.col("trt.description"),
+            F.col("trt.cost").alias("treatment_cost"),
+            F.col("trt.treatment_cost_status"),
+            F.to_date(F.col("trt.treatment_date")).alias("date_key"),
+        )
+    )
+
+
+def build_fact_billing(df_billing, df_treatments, appointments):
+    lookup = appointment_dimension_lookup(appointments)
+    return (
+        df_billing.alias("bil")
+        .join(
+            df_treatments.select(
+                F.col("treatment_id").alias("_trt_id"),
+                F.col("appointment_id").alias("_trt_appt_id"),
+            ),
+            F.col("bil.treatment_id") == F.col("_trt_id"),
+            "left",
+        )
+        .join(
+            lookup,
+            F.col("_trt_appt_id") == F.col("_appt_id"),
+            "left",
+        )
+        .select(
+            F.col("bil.bill_id"),
+            F.col("bil.patient_id"),
+            F.col("bil.treatment_id"),
+            F.col("_appt_doctor_id").alias("doctor_id"),
+            F.to_date(F.col("bil.bill_date")).alias("date_key"),
+            F.col("bil.payment_method"),
+            F.col("bil.payment_status"),
+            F.col("bil.amount").alias("billed_amount"),
+            F.col("bil.billing_status"),
+            (F.col("bil.payment_status") == "Paid").alias("is_paid"),
+        )
+    )
+
+
+def build_fact_billing_treatments(df_billing, df_treatments, appointments):
+    lookup = appointment_dimension_lookup(appointments)
+    return (
+        df_billing.alias("bil")
+        .join(
+            df_treatments.alias("trt"),
+            F.col("bil.treatment_id") == F.col("trt.treatment_id"),
+            "inner",
+        )
+        .join(
+            lookup,
+            F.col("trt.appointment_id") == F.col("_appt_id"),
+            "left",
+        )
+        .select(
+            F.col("bil.bill_id"),
+            F.col("bil.patient_id"),
+            F.col("bil.treatment_id"),
+            F.col("trt.appointment_id"),
+            F.col("_appt_doctor_id").alias("doctor_id"),
+            F.to_date(F.col("bil.bill_date")).alias("date_key"),
+            F.col("bil.payment_method"),
+            F.col("bil.payment_status"),
+            F.col("bil.amount").alias("billed_amount"),
+            (F.col("bil.payment_status") == "Paid").alias("is_paid"),
+        )
+    )
+
+
+def build_fact_treatment_financials(df_treatments, df_billing, appointments):
+    lookup = appointment_dimension_lookup(appointments)
+    # Billing is a 1:N child of treatments: pre-aggregate it to the treatment
+    # grain once, so a treatment cost is never multiplied by its bill count.
+    billing_by_treatment = df_billing.groupBy("treatment_id").agg(
+        F.count("bill_id").alias("_bill_count"),
+        F.sum("amount").alias("treatment_total_billed"),
+    )
+    financial_billing = billing_by_treatment.select(
+        F.col("treatment_id").alias("_fin_treatment_id"),
+        F.col("_bill_count"),
+        F.coalesce(F.col("treatment_total_billed"), F.lit(0))
+        .cast(DecimalType(18, 2))
+        .alias("total_billed_amount"),
+    )
+    return (
+        df_treatments.alias("trt")
+        .join(
+            financial_billing.alias("fin"),
+            F.col("trt.treatment_id") == F.col("_fin_treatment_id"),
+            "left",
+        )
+        .join(
+            lookup,
+            F.col("trt.appointment_id") == F.col("_appt_id"),
+            "left",
+        )
+        .select(
+            F.col("trt.treatment_id"),
+            F.col("trt.appointment_id"),
+            F.col("_appt_patient_id").alias("patient_id"),
+            F.col("_appt_doctor_id").alias("doctor_id"),
+            F.col("trt.treatment_type"),
+            F.to_date(F.col("trt.treatment_date")).alias("date_key"),
+            F.coalesce(F.col("_bill_count"), F.lit(0)).alias("bill_count"),
+            F.coalesce(F.col("total_billed_amount"), F.lit(0))
+            .cast(DecimalType(18, 2))
+            .alias("total_billed_amount"),
+            F.col("trt.cost").alias("treatment_cost"),
+            (
+                F.coalesce(F.col("total_billed_amount"), F.lit(0))
+                - F.col("trt.cost")
+            ).alias("revenue_variance"),
+        )
+    )
+
+
+def build_fact_frames(spark, df_treatments, df_billing):
+    """Build the four facts that need appointment patient/doctor references.
+
+    The lookup reads the FULL Silver appointments table, while the caller keeps
+    each fact's MERGE scope on the changed keys only.
+    """
+    appointments = spark.table(lh.qualified(lh.SILVER, "appointments"))
+    return {
+        "fact_treatments": build_fact_treatments(df_treatments, appointments),
+        "fact_billing": build_fact_billing(df_billing, df_treatments, appointments),
+        "fact_billing_treatments": build_fact_billing_treatments(
+            df_billing, df_treatments, appointments
+        ),
+        "fact_treatment_financials": build_fact_treatment_financials(
+            df_treatments, df_billing, appointments
+        ),
+    }
 
 
 def main():
@@ -339,16 +648,9 @@ def main():
 
     print("\nBuilding fact DataFrames...")
 
-    # Billing is a 1:N child of treatments: pre-aggregate it to the treatment
-    # grain once, then use that aggregate
-    # everywhere a treatment cost meets billing money, so a treatment cost is
-    # never multiplied by the number of bills that treatment has.
-    billing_by_treatment = df_billing.groupBy("treatment_id").agg(
-        F.count("bill_id").alias("_bill_count"),
-        F.sum("amount").alias("treatment_total_billed"),
-    )
-
-    # 5. Fact Appointments - grain: one row per appointment
+    # 5. Fact Appointments - grain: one row per appointment.
+    # Free-text reason_for_visit stays in Bronze/Silver only: it can contain
+    # health information and is not published to the Gold serving table.
     fact_appointments = df_appointments.select(
         F.col("appointment_id"),
         F.col("patient_id"),
@@ -357,145 +659,16 @@ def main():
         F.col("appointment_timestamp"),
         F.col("status").alias("appointment_status"),
         F.col("is_noshow"),
-        F.col("reason_for_visit"),
     )
 
-    # 6. Fact Treatments - grain: one row per treatment (event + its cost)
-    fact_treatments = (
-        df_treatments.alias("trt")
-        .join(
-            df_appointments.select(
-                F.col("appointment_id").alias("_appt_id"),
-                F.col("patient_id").alias("_appt_patient_id"),
-                F.col("doctor_id").alias("_appt_doctor_id"),
-            ),
-            F.col("trt.appointment_id") == F.col("_appt_id"),
-            "left",
-        )
-        .select(
-            F.col("trt.treatment_id"),
-            F.col("trt.appointment_id"),
-            F.col("_appt_patient_id").alias("patient_id"),
-            F.col("_appt_doctor_id").alias("doctor_id"),
-            F.col("trt.treatment_type"),
-            F.col("trt.description"),
-            F.col("trt.cost").alias("treatment_cost"),
-            F.col("trt.treatment_cost_status"),
-            F.to_date(F.col("trt.treatment_date")).alias("date_key"),
-        )
-    )
-
-    # 7. Fact Billing - grain: one row per bill
-    fact_billing = (
-        df_billing.alias("bil")
-        .join(
-            df_treatments.select(
-                F.col("treatment_id").alias("_trt_id"),
-                F.col("appointment_id").alias("_trt_appt_id"),
-            ),
-            F.col("bil.treatment_id") == F.col("_trt_id"),
-            "left",
-        )
-        .join(
-            df_appointments.select(
-                F.col("appointment_id").alias("_appt_id"),
-                F.col("doctor_id").alias("_appt_doctor_id"),
-            ),
-            F.col("_trt_appt_id") == F.col("_appt_id"),
-            "left",
-        )
-        .select(
-            F.col("bil.bill_id"),
-            F.col("bil.patient_id"),
-            F.col("bil.treatment_id"),
-            F.col("_appt_doctor_id").alias("doctor_id"),
-            F.to_date(F.col("bil.bill_date")).alias("date_key"),
-            F.col("bil.payment_method"),
-            F.col("bil.payment_status"),
-            F.col("bil.amount").alias("billed_amount"),
-            F.col("bil.billing_status"),
-            (F.col("bil.payment_status") == "Paid").alias("is_paid"),
-        )
-    )
-
-    # 8. Fact Billing + Treatments - grain: one row per bill. It carries billed
-    # money only; treatment cost lives in fact_treatment_financials at
-    # treatment grain, so no allocated cost is stored here.
-    fact_billing_treatments = (
-        df_billing.alias("bil")
-        .join(
-            df_treatments.alias("trt"),
-            F.col("bil.treatment_id") == F.col("trt.treatment_id"),
-            "inner",
-        )
-        .join(
-            df_appointments.select(
-                F.col("appointment_id").alias("_appt_id"),
-                F.col("doctor_id").alias("_appt_doctor_id"),
-            ),
-            F.col("trt.appointment_id") == F.col("_appt_id"),
-            "left",
-        )
-        .select(
-            F.col("bil.bill_id"),
-            F.col("bil.patient_id"),
-            F.col("bil.treatment_id"),
-            F.col("trt.appointment_id"),
-            F.col("_appt_doctor_id").alias("doctor_id"),
-            F.to_date(F.col("bil.bill_date")).alias("date_key"),
-            F.col("bil.payment_method"),
-            F.col("bil.payment_status"),
-            F.col("bil.amount").alias("billed_amount"),
-            (F.col("bil.payment_status") == "Paid").alias("is_paid"),
-        )
-    )
-
-    # 9. Fact Treatment Financials - grain: one row per treatment.
-    # Corrected-grain financial fact: every dataset is pre-aggregated to
-    # treatment_id before the join, so revenue/profit aggregations are exact and
-    # a treatment cost can never be duplicated.
-    financial_billing = billing_by_treatment.select(
-        F.col("treatment_id").alias("_fin_treatment_id"),
-        F.col("_bill_count"),
-        F.coalesce(F.col("treatment_total_billed"), F.lit(0))
-        .cast(DecimalType(18, 2))
-        .alias("total_billed_amount"),
-    )
-
-    fact_treatment_financials = (
-        df_treatments.alias("trt")
-        .join(
-            financial_billing.alias("fin"),
-            F.col("trt.treatment_id") == F.col("_fin_treatment_id"),
-            "left",
-        )
-        .join(
-            df_appointments.select(
-                F.col("appointment_id").alias("_appt_id"),
-                F.col("patient_id").alias("_appt_patient_id"),
-                F.col("doctor_id").alias("_appt_doctor_id"),
-            ),
-            F.col("trt.appointment_id") == F.col("_appt_id"),
-            "left",
-        )
-        .select(
-            F.col("trt.treatment_id"),
-            F.col("trt.appointment_id"),
-            F.col("_appt_patient_id").alias("patient_id"),
-            F.col("_appt_doctor_id").alias("doctor_id"),
-            F.col("trt.treatment_type"),
-            F.to_date(F.col("trt.treatment_date")).alias("date_key"),
-            F.coalesce(F.col("_bill_count"), F.lit(0)).alias("bill_count"),
-            F.coalesce(F.col("total_billed_amount"), F.lit(0))
-            .cast(DecimalType(18, 2))
-            .alias("total_billed_amount"),
-            F.col("trt.cost").alias("treatment_cost"),
-            (
-                F.coalesce(F.col("total_billed_amount"), F.lit(0))
-                - F.col("trt.cost")
-            ).alias("revenue_variance"),
-        )
-    )
+    # 6-9. Facts that derive patient_id/doctor_id from appointments. The
+    # appointment lookup inside build_fact_frames reads the FULL Silver table;
+    # the MERGE scope below stays on the keys this run changed.
+    fact_frames = build_fact_frames(spark, df_treatments, df_billing)
+    fact_treatments = fact_frames["fact_treatments"]
+    fact_billing = fact_frames["fact_billing"]
+    fact_billing_treatments = fact_frames["fact_billing_treatments"]
+    fact_treatment_financials = fact_frames["fact_treatment_financials"]
 
     tables_to_write = [
         (dim_patients, "dim_patients", chg["patients"]),

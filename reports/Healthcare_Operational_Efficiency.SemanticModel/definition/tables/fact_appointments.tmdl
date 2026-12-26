@@ -58,20 +58,12 @@ table fact_appointments
 
 		annotation SummarizationSetBy = Automatic
 
-	column reason_for_visit
-		dataType: string
-		lineageTag: 009d602b-e0c3-40d2-913d-7d7bcc495a93
-		summarizeBy: none
-		sourceColumn: reason_for_visit
-
-		annotation SummarizationSetBy = Automatic
-
 	partition fact_appointments = m
 		mode: import
 		source =
 				let
 				    Source = PostgreSQL.Database(pNeonServer, pNeonDatabase),
-				    Data = Value.NativeQuery(Source, "SELECT appointment_id, patient_id, doctor_id, date_key, appointment_timestamp, appointment_status, is_noshow, reason_for_visit FROM public.fact_appointments", null, [EnableFolding=true])
+				    Data = Value.NativeQuery(Source, "SELECT appointment_id, patient_id, doctor_id, date_key, appointment_timestamp, appointment_status, is_noshow FROM public.fact_appointments", null, [EnableFolding=true])
 				in
 				    Data
 
