@@ -354,6 +354,171 @@ def write_gold_table(df, table_name, delete_scope_df=None):
     df.unpersist()
 
 
+def appointment_dimension_lookup(appointments):
+    """Patient/doctor references for the fact tables.
+
+    Built from the FULL Silver appointments table, never from the run-scoped
+    ``df_appointments``: a treatment or billing change whose appointment did
+    not change this run must still resolve its existing patient_id/doctor_id,
+    otherwise the scoped MERGE overwrites them with NULL.
+    """
+    return appointments.select(
+        F.col("appointment_id").alias("_appt_id"),
+        F.col("patient_id").alias("_appt_patient_id"),
+        F.col("doctor_id").alias("_appt_doctor_id"),
+    )
+
+
+def build_fact_treatments(df_treatments, appointments):
+    lookup = appointment_dimension_lookup(appointments)
+    return (
+        df_treatments.alias("trt")
+        .join(
+            lookup,
+            F.col("trt.appointment_id") == F.col("_appt_id"),
+            "left",
+        )
+        .select(
+            F.col("trt.treatment_id"),
+            F.col("trt.appointment_id"),
+            F.col("_appt_patient_id").alias("patient_id"),
+            F.col("_appt_doctor_id").alias("doctor_id"),
+            F.col("trt.treatment_type"),
+            F.col("trt.description"),
+            F.col("trt.cost").alias("treatment_cost"),
+            F.col("trt.treatment_cost_status"),
+            F.to_date(F.col("trt.treatment_date")).alias("date_key"),
+        )
+    )
+
+
+def build_fact_billing(df_billing, df_treatments, appointments):
+    lookup = appointment_dimension_lookup(appointments)
+    return (
+        df_billing.alias("bil")
+        .join(
+            df_treatments.select(
+                F.col("treatment_id").alias("_trt_id"),
+                F.col("appointment_id").alias("_trt_appt_id"),
+            ),
+            F.col("bil.treatment_id") == F.col("_trt_id"),
+            "left",
+        )
+        .join(
+            lookup,
+            F.col("_trt_appt_id") == F.col("_appt_id"),
+            "left",
+        )
+        .select(
+            F.col("bil.bill_id"),
+            F.col("bil.patient_id"),
+            F.col("bil.treatment_id"),
+            F.col("_appt_doctor_id").alias("doctor_id"),
+            F.to_date(F.col("bil.bill_date")).alias("date_key"),
+            F.col("bil.payment_method"),
+            F.col("bil.payment_status"),
+            F.col("bil.amount").alias("billed_amount"),
+            F.col("bil.billing_status"),
+            (F.col("bil.payment_status") == "Paid").alias("is_paid"),
+        )
+    )
+
+
+def build_fact_billing_treatments(df_billing, df_treatments, appointments):
+    lookup = appointment_dimension_lookup(appointments)
+    return (
+        df_billing.alias("bil")
+        .join(
+            df_treatments.alias("trt"),
+            F.col("bil.treatment_id") == F.col("trt.treatment_id"),
+            "inner",
+        )
+        .join(
+            lookup,
+            F.col("trt.appointment_id") == F.col("_appt_id"),
+            "left",
+        )
+        .select(
+            F.col("bil.bill_id"),
+            F.col("bil.patient_id"),
+            F.col("bil.treatment_id"),
+            F.col("trt.appointment_id"),
+            F.col("_appt_doctor_id").alias("doctor_id"),
+            F.to_date(F.col("bil.bill_date")).alias("date_key"),
+            F.col("bil.payment_method"),
+            F.col("bil.payment_status"),
+            F.col("bil.amount").alias("billed_amount"),
+            (F.col("bil.payment_status") == "Paid").alias("is_paid"),
+        )
+    )
+
+
+def build_fact_treatment_financials(df_treatments, df_billing, appointments):
+    lookup = appointment_dimension_lookup(appointments)
+    # Billing is a 1:N child of treatments: pre-aggregate it to the treatment
+    # grain once, so a treatment cost is never multiplied by its bill count.
+    billing_by_treatment = df_billing.groupBy("treatment_id").agg(
+        F.count("bill_id").alias("_bill_count"),
+        F.sum("amount").alias("treatment_total_billed"),
+    )
+    financial_billing = billing_by_treatment.select(
+        F.col("treatment_id").alias("_fin_treatment_id"),
+        F.col("_bill_count"),
+        F.coalesce(F.col("treatment_total_billed"), F.lit(0))
+        .cast(DecimalType(18, 2))
+        .alias("total_billed_amount"),
+    )
+    return (
+        df_treatments.alias("trt")
+        .join(
+            financial_billing.alias("fin"),
+            F.col("trt.treatment_id") == F.col("_fin_treatment_id"),
+            "left",
+        )
+        .join(
+            lookup,
+            F.col("trt.appointment_id") == F.col("_appt_id"),
+            "left",
+        )
+        .select(
+            F.col("trt.treatment_id"),
+            F.col("trt.appointment_id"),
+            F.col("_appt_patient_id").alias("patient_id"),
+            F.col("_appt_doctor_id").alias("doctor_id"),
+            F.col("trt.treatment_type"),
+            F.to_date(F.col("trt.treatment_date")).alias("date_key"),
+            F.coalesce(F.col("_bill_count"), F.lit(0)).alias("bill_count"),
+            F.coalesce(F.col("total_billed_amount"), F.lit(0))
+            .cast(DecimalType(18, 2))
+            .alias("total_billed_amount"),
+            F.col("trt.cost").alias("treatment_cost"),
+            (
+                F.coalesce(F.col("total_billed_amount"), F.lit(0))
+                - F.col("trt.cost")
+            ).alias("revenue_variance"),
+        )
+    )
+
+
+def build_fact_frames(spark, df_treatments, df_billing):
+    """Build the four facts that need appointment patient/doctor references.
+
+    The lookup reads the FULL Silver appointments table, while the caller keeps
+    each fact's MERGE scope on the changed keys only.
+    """
+    appointments = spark.table(lh.qualified(lh.SILVER, "appointments"))
+    return {
+        "fact_treatments": build_fact_treatments(df_treatments, appointments),
+        "fact_billing": build_fact_billing(df_billing, df_treatments, appointments),
+        "fact_billing_treatments": build_fact_billing_treatments(
+            df_billing, df_treatments, appointments
+        ),
+        "fact_treatment_financials": build_fact_treatment_financials(
+            df_treatments, df_billing, appointments
+        ),
+    }
+
+
 def main():
     global spark
     spark = lh.build_spark("HMD_Gold_Transformation")
@@ -483,15 +648,6 @@ def main():
 
     print("\nBuilding fact DataFrames...")
 
-    # Billing is a 1:N child of treatments: pre-aggregate it to the treatment
-    # grain once, then use that aggregate
-    # everywhere a treatment cost meets billing money, so a treatment cost is
-    # never multiplied by the number of bills that treatment has.
-    billing_by_treatment = df_billing.groupBy("treatment_id").agg(
-        F.count("bill_id").alias("_bill_count"),
-        F.sum("amount").alias("treatment_total_billed"),
-    )
-
     # 5. Fact Appointments - grain: one row per appointment.
     # Free-text reason_for_visit stays in Bronze/Silver only: it can contain
     # health information and is not published to the Gold serving table.
@@ -505,142 +661,14 @@ def main():
         F.col("is_noshow"),
     )
 
-    # 6. Fact Treatments - grain: one row per treatment (event + its cost)
-    fact_treatments = (
-        df_treatments.alias("trt")
-        .join(
-            df_appointments.select(
-                F.col("appointment_id").alias("_appt_id"),
-                F.col("patient_id").alias("_appt_patient_id"),
-                F.col("doctor_id").alias("_appt_doctor_id"),
-            ),
-            F.col("trt.appointment_id") == F.col("_appt_id"),
-            "left",
-        )
-        .select(
-            F.col("trt.treatment_id"),
-            F.col("trt.appointment_id"),
-            F.col("_appt_patient_id").alias("patient_id"),
-            F.col("_appt_doctor_id").alias("doctor_id"),
-            F.col("trt.treatment_type"),
-            F.col("trt.description"),
-            F.col("trt.cost").alias("treatment_cost"),
-            F.col("trt.treatment_cost_status"),
-            F.to_date(F.col("trt.treatment_date")).alias("date_key"),
-        )
-    )
-
-    # 7. Fact Billing - grain: one row per bill
-    fact_billing = (
-        df_billing.alias("bil")
-        .join(
-            df_treatments.select(
-                F.col("treatment_id").alias("_trt_id"),
-                F.col("appointment_id").alias("_trt_appt_id"),
-            ),
-            F.col("bil.treatment_id") == F.col("_trt_id"),
-            "left",
-        )
-        .join(
-            df_appointments.select(
-                F.col("appointment_id").alias("_appt_id"),
-                F.col("doctor_id").alias("_appt_doctor_id"),
-            ),
-            F.col("_trt_appt_id") == F.col("_appt_id"),
-            "left",
-        )
-        .select(
-            F.col("bil.bill_id"),
-            F.col("bil.patient_id"),
-            F.col("bil.treatment_id"),
-            F.col("_appt_doctor_id").alias("doctor_id"),
-            F.to_date(F.col("bil.bill_date")).alias("date_key"),
-            F.col("bil.payment_method"),
-            F.col("bil.payment_status"),
-            F.col("bil.amount").alias("billed_amount"),
-            F.col("bil.billing_status"),
-            (F.col("bil.payment_status") == "Paid").alias("is_paid"),
-        )
-    )
-
-    # 8. Fact Billing + Treatments - grain: one row per bill. It carries billed
-    # money only; treatment cost lives in fact_treatment_financials at
-    # treatment grain, so no allocated cost is stored here.
-    fact_billing_treatments = (
-        df_billing.alias("bil")
-        .join(
-            df_treatments.alias("trt"),
-            F.col("bil.treatment_id") == F.col("trt.treatment_id"),
-            "inner",
-        )
-        .join(
-            df_appointments.select(
-                F.col("appointment_id").alias("_appt_id"),
-                F.col("doctor_id").alias("_appt_doctor_id"),
-            ),
-            F.col("trt.appointment_id") == F.col("_appt_id"),
-            "left",
-        )
-        .select(
-            F.col("bil.bill_id"),
-            F.col("bil.patient_id"),
-            F.col("bil.treatment_id"),
-            F.col("trt.appointment_id"),
-            F.col("_appt_doctor_id").alias("doctor_id"),
-            F.to_date(F.col("bil.bill_date")).alias("date_key"),
-            F.col("bil.payment_method"),
-            F.col("bil.payment_status"),
-            F.col("bil.amount").alias("billed_amount"),
-            (F.col("bil.payment_status") == "Paid").alias("is_paid"),
-        )
-    )
-
-    # 9. Fact Treatment Financials - grain: one row per treatment.
-    # Corrected-grain financial fact: every dataset is pre-aggregated to
-    # treatment_id before the join, so revenue/profit aggregations are exact and
-    # a treatment cost can never be duplicated.
-    financial_billing = billing_by_treatment.select(
-        F.col("treatment_id").alias("_fin_treatment_id"),
-        F.col("_bill_count"),
-        F.coalesce(F.col("treatment_total_billed"), F.lit(0))
-        .cast(DecimalType(18, 2))
-        .alias("total_billed_amount"),
-    )
-
-    fact_treatment_financials = (
-        df_treatments.alias("trt")
-        .join(
-            financial_billing.alias("fin"),
-            F.col("trt.treatment_id") == F.col("_fin_treatment_id"),
-            "left",
-        )
-        .join(
-            df_appointments.select(
-                F.col("appointment_id").alias("_appt_id"),
-                F.col("patient_id").alias("_appt_patient_id"),
-                F.col("doctor_id").alias("_appt_doctor_id"),
-            ),
-            F.col("trt.appointment_id") == F.col("_appt_id"),
-            "left",
-        )
-        .select(
-            F.col("trt.treatment_id"),
-            F.col("trt.appointment_id"),
-            F.col("_appt_patient_id").alias("patient_id"),
-            F.col("_appt_doctor_id").alias("doctor_id"),
-            F.col("trt.treatment_type"),
-            F.to_date(F.col("trt.treatment_date")).alias("date_key"),
-            F.coalesce(F.col("_bill_count"), F.lit(0)).alias("bill_count"),
-            F.coalesce(F.col("total_billed_amount"), F.lit(0))
-            .cast(DecimalType(18, 2))
-            .alias("total_billed_amount"),
-            F.col("trt.cost").alias("treatment_cost"),
-            (
-                F.coalesce(F.col("total_billed_amount"), F.lit(0))
-                - F.col("trt.cost")
-            ).alias("revenue_variance"),
-        )
-    )
+    # 6-9. Facts that derive patient_id/doctor_id from appointments. The
+    # appointment lookup inside build_fact_frames reads the FULL Silver table;
+    # the MERGE scope below stays on the keys this run changed.
+    fact_frames = build_fact_frames(spark, df_treatments, df_billing)
+    fact_treatments = fact_frames["fact_treatments"]
+    fact_billing = fact_frames["fact_billing"]
+    fact_billing_treatments = fact_frames["fact_billing_treatments"]
+    fact_treatment_financials = fact_frames["fact_treatment_financials"]
 
     tables_to_write = [
         (dim_patients, "dim_patients", chg["patients"]),
