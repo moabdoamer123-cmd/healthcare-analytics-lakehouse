@@ -11,10 +11,13 @@ Iceberg tables through the same REST catalog, so transactions, snapshots,
 time travel and schema evolution are identical across Bronze, Silver and Gold.
 """
 
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 
 from pyspark.sql import SparkSession
+
+logger = logging.getLogger(__name__)
 from pyspark.sql import functions as F
 
 # ---------------------------------------------------------------------------
@@ -368,8 +371,10 @@ def latest_bronze(spark, table_name, pk_col, run_id=None):
 
     Passing ``run_id`` restricts the window to the keys touched by that Bronze
     batch, so Silver does not re-read and re-process the whole history every run.
-    A run id with no rows in Bronze (for example Bronze was executed outside this
-    Airflow run) falls back to the full snapshot instead of processing nothing.
+    A run id with no rows in Bronze returns an empty DataFrame with the Bronze
+    schema: an empty batch means "no source changes", so Silver skips that table
+    entirely (no merge, no _changed_keys rows, and Gold does not see those keys).
+    Only ``run_id=None`` (a deliberate manual full load) reads the full snapshot.
     """
     from pyspark.sql.window import Window
 
@@ -377,13 +382,19 @@ def latest_bronze(spark, table_name, pk_col, run_id=None):
 
     if run_id:
         batch = df.filter(F.col("_ingestion_run_id") == run_id)
-        if not batch.isEmpty():
-            affected = (
-                batch.select(F.col(pk_col))
-                .where(F.col(pk_col).isNotNull())
-                .distinct()
+        if batch.isEmpty():
+            # Empty batch during scheduled run -> skip this table
+            logger.info(
+                f"Skipping {table_name} because batch run_id={run_id} has no rows"
+                " (no source changes on this scheduled run)"
             )
-            df = df.join(affected, on=pk_col, how="inner")
+            return spark.createDataFrame([], schema=df.schema)
+        affected = (
+            batch.select(F.col(pk_col))
+            .where(F.col(pk_col).isNotNull())
+            .distinct()
+        )
+        df = df.join(affected, on=pk_col, how="inner")
 
     order = [F.col("_ingested_at").desc(), F.col("_row_hash").desc()]
     if "_source_updated_at" in df.columns:      # older Bronze tables do not have it yet
