@@ -43,7 +43,7 @@
               },
               "queryRef": "dim_patients.gender",
               "nativeQueryRef": "gender",
-              "active": false
+              "active": true
             }
           ]
         },
