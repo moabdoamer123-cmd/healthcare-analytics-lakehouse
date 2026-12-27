@@ -36,6 +36,7 @@ never read as a source (see `lakehouse_io.SOURCE_MAPPING`).
 | `insurance_number` | text | PII — dropped from Gold; stays in Bronze/Silver only (BR-32) |
 | `registration_date` | date | Reference date for `age` (BR-05) |
 | `updated_at` | timestamptz | **Added by migration 001**; incremental watermark (BR-23) |
+| `deleted_at` | timestamptz | **Added by migration 002**; NULL = live, set by the BEFORE DELETE trigger (soft delete) |
 
 ### `raw.doctors`
 
@@ -48,6 +49,7 @@ never read as a source (see `lakehouse_io.SOURCE_MAPPING`).
 | `years_experience` | int | ≥ 0 (BR-08) |
 | `phone_number`, `email` | text | PII — dropped/null in Gold |
 | `updated_at` | timestamptz | Watermark |
+| `deleted_at` | timestamptz | Soft-delete flag (migration 002) |
 
 ### `raw.appointments`
 
@@ -60,6 +62,7 @@ never read as a source (see `lakehouse_io.SOURCE_MAPPING`).
 | `status` | text | Normalised to the 4 allowed values (BR-10) |
 | `reason_for_visit` | text | Free text; kept in Bronze/Silver only, dropped from Gold (BR-32) |
 | `updated_at` | timestamptz | Watermark |
+| `deleted_at` | timestamptz | Soft-delete flag (migration 002) |
 
 ### `raw.treatments`
 
@@ -72,6 +75,7 @@ never read as a source (see `lakehouse_io.SOURCE_MAPPING`).
 | `treatment_date` | timestamp | Event date; source of `date_key` |
 | `description` | text | Descriptive attribute |
 | `updated_at` | timestamptz | Watermark |
+| `deleted_at` | timestamptz | Soft-delete flag (migration 002) |
 
 ### `raw.billing`
 
@@ -84,6 +88,7 @@ never read as a source (see `lakehouse_io.SOURCE_MAPPING`).
 | `payment_status` | text | `Paid` / `Pending` / `Failed` / `Refunded` (BR-15) |
 | `bill_date` | timestamp | Event date |
 | `updated_at` | timestamptz | Watermark |
+| `deleted_at` | timestamptz | Soft-delete flag (migration 002) |
 
 ## 2. Bronze — `lakehouse.bronze.<table>`
 
@@ -99,6 +104,7 @@ extract batch is preserved.
 | `_source_table` | string | Logical table name; lineage and reconciliation |
 | `_row_hash` | long | `xxhash64` over every source column cast to string — a stable fingerprint that breaks ties inside one batch (BR-02) |
 | `_source_updated_at` | timestamp | `raw.<table>.updated_at` version marker, kept in Bronze so replay is idempotent (BR-23); present when the source table has `updated_at` |
+| `deleted_at` | timestamp | `raw.<table>.deleted_at` soft-delete flag; NULL = live. A source DELETE sets it (trigger from migration 002); present when the source table has the column |
 
 ### `lakehouse.bronze._watermarks`
 
@@ -116,8 +122,12 @@ Append-only watermark history (newest row wins).
 Current valid state, one row per business key, written with `MERGE INTO`.
 Every table keeps its Bronze lineage columns (`_ingested_at`,
 `_ingestion_run_id`, `_source_table`, `_row_hash`; `_source_updated_at` when the
-source table has `updated_at`); the columns below are the source columns plus
-the derived ones.
+source table has `updated_at`; `deleted_at` when the source table has the
+soft-delete column); the columns below are the source columns plus the derived
+ones. A soft-deleted row stays in Silver with `deleted_at` set; Gold and the
+Neon serving tables exclude deleted keys and the rows that point at them
+(patients/doctors → appointments → treatments). The cascade stops there:
+billing rows survive under the unknown member (see section 5).
 
 ### `lakehouse.silver.patients`
 
@@ -258,6 +268,15 @@ Free-text `reason_for_visit` is not included (BR-32).
 `payment_method`, `payment_status`, `billed_amount`, `billing_status`,
 `is_paid`.
 
+**Deleted patients:** the delete cascade stops at treatments, so billing rows
+survive a deleted patient, doctor, appointment or treatment. A live billing row
+whose patient was soft-deleted stays in `fact_billing` and
+`fact_billing_treatments` (Gold and Neon) with `patient_id = '-1'`; the row is
+attributed to the unknown member, the same sentinel the erasure path uses.
+`'-1'` is not a row in `dim_patients`. The amount, dates and every other
+billing column stay exactly as they were, because billing is a financial
+record and historical revenue must not change retroactively.
+
 ### `fact_billing_treatments` — one row per bill (billed money only)
 
 | Column | Meaning |
@@ -293,7 +312,7 @@ This fact never carries treatment cost: cost and variance live in
 `public.fact_treatment_financials` — same columns and grain as the Gold tables
 above. Later runs publish only the keys the run touched: rows are staged in
 `<table>__staging` and `MERGE`d into the serving table, and touched keys that
-left Gold are deleted. The first run or a schema change uses stage-then-swap
+left Gold (including soft-deleted keys) are deleted. The first run or a schema change uses stage-then-swap
 (`<table>__staging` → `DROP` + `RENAME` in one transaction), so Power BI never
 reads a half-written table. Power BI reads this layer through the native
 PostgreSQL connector (`pNeonServer`, `pNeonDatabase`).

@@ -89,14 +89,16 @@ healthcare-analytics-lakehouse/
 │   ├── 09_erase_patient.py               # Manual patient erasure (Bronze, Silver, Gold, Neon)
 │   ├── apply_neon_migrations.py          # Applies scripts/migrations/*.sql to Neon
 │   ├── bootstrap_neon_raw_source.py      # Creates the raw source schema and seeds it
+│   ├── check_storage_budget.py           # Storage guardrail: warns/fails against the Neon Free tier cap
 │   ├── diagnose_neon.py                  # Ad-hoc Neon check: lists schemas and target tables
 │   ├── verify_billing_variance.py        # Forensic check of the zero-variance source data
 │   ├── powerbi_device_login.py          # One-time delegated Power BI login (device code) → writes POWERBI_REFRESH_TOKEN
 │   ├── powerbi_verify_refresh.py        # Inspect refresh history + keep the rotated token chain healthy
 │   ├── powerbi_refresh_schedule.py      # Show / enable / disable the Power BI scheduled refresh
-│   ├── migrations/                       # raw.* watermark column + trigger
+│   ├── migrations/                       # raw.* watermark and soft-delete columns + triggers
 ├── tests/                                # pytest suite (unit + integration markers)
 ├── docs/                                 # Data dictionary, business rules, recorded Iceberg demos
+│   ├── COST_AND_RETENTION.md              # Measured storage numbers, snapshot retention, free-tier limits, guardrail
 │   ├── ERASURE.md                        # Manual patient-erasure runbook (Bronze → Gold → Neon)
 │   └── architecture/                     # Conceptual, logical and physical architecture diagrams
 ├── reports/                              # Power BI Project (.pbip) — semantic model + report
@@ -190,7 +192,11 @@ python /opt/airflow/scripts/07_iceberg_maintenance.py --table gold.fact_billing
 - `rewrite_data_files` — compacts the small files that incremental appends and MERGEs leave behind (fewer, larger files → faster scans);
 - `expire_snapshots` — drops snapshots older than `--older-than-days` (default 7) while keeping the last `--retain-last` (default 5), so table metadata and orphaned data files do not grow without bound.
 
+A failed procedure fails the task: the script has no catch-all, so a `rewrite_data_files` or `expire_snapshots` error stops `iceberg_maintenance` and turns the DAG run red.
+
 Other flags: `--target-file-size-bytes` (compaction target, default 128 MiB), `--skip-rewrite`, `--skip-expire`.
+
+The measured data sizes, what the 5-snapshot / 7-day expiry actually bounds, the Neon and Power BI free-tier limits, the nightly maintenance cost and the storage guardrail (`scripts/check_storage_budget.py`) are in [docs/COST_AND_RETENTION.md](docs/COST_AND_RETENTION.md).
 
 ### Time travel
 
@@ -264,6 +270,7 @@ The source tables carry `updated_at timestamptz` (added by `scripts/migrations/0
 - each run reads the source database clock once (`SELECT clock_timestamp() AT TIME ZONE 'UTC'`); with a stored watermark the extract window is `updated_at >= watermark AND updated_at < source clock`, so the window advances even when every source row shares one `updated_at`;
 - `_source_updated_at` stays in Bronze, and incoming rows are anti-joined on `(_source_updated_at, _row_hash)` so a row already ingested in the window is not appended twice;
 - the run clock captured before the extract is recorded in `lakehouse.bronze._watermarks` (append-only history) only after the Iceberg append succeeded — and also for a quiet table with zero new rows — so a failed write never moves it forward and the window never stalls;
+- `raw.<table>.deleted_at` (added by `scripts/migrations/002_raw_soft_delete.sql` with a BEFORE DELETE trigger that fills it, bumps `updated_at` and cancels the delete) is the delete flag: a source DELETE arrives as an update in the normal window, Bronze appends the flagged row, Silver keeps `deleted_at`, and Gold and the Neon serving tables remove the deleted row. The delete cascade runs patients/doctors → appointments → treatments and stops there: billing rows survive under the unknown-member key `'-1'` (see Known Limitations);
 - a table without `updated_at`, an inspection failure, or an empty watermark history falls back to a full extract instead of failing the run;
 - Silver processes only the keys touched by the current Bronze `_ingestion_run_id` (`latest_bronze(..., run_id=...)`), prunes stale keys only inside that batch and records the touched keys in `silver._changed_keys`;
 - Gold MERGEs only the keys recorded for the run and deletes scoped keys that left the valid set.
@@ -284,6 +291,28 @@ The Airflow DAG runs eight sequential tasks (executed by Celery workers via Redi
 8. **`power_bi_refresh`** — triggers a Power BI Service dataset refresh via the REST API
 
 A failure at any stage blocks every task downstream — a broken pipeline never silently reports success.
+
+### Failure alerts
+
+Airflow's built-in `email_on_failure` only sends mail when `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` and `SMTP_MAIL_FROM` are set; `.env.example` ships them empty, so by default no mail leaves. The DAG also has a webhook alert that needs only one variable:
+
+- Set `ALERT_WEBHOOK_URL` in `.env` to a webhook URL that accepts a JSON POST with a `text` field — for example a Slack incoming webhook, a Mattermost incoming webhook or a Google Chat webhook. No paid service is needed.
+- When a task fails for good (after its retries), `notify_failure` posts one JSON message. It contains the DAG id, the task id, the run id, the error type and message, and the task log URL (a link into the Airflow UI).
+- When `ALERT_WEBHOOK_URL` is empty, the callback does nothing. If the webhook rejects the message or cannot be reached, the callback prints a warning and does not raise: the task error stays the reason the run is red.
+
+To test the route after you set the variable:
+
+```bash
+docker compose exec airflow-worker python - <<'PY'
+import importlib.util
+spec = importlib.util.spec_from_file_location("dag", "/opt/airflow/dags/hmd_medallion_etl_pipeline.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print(mod.notify_failure({}))
+PY
+```
+
+`True` means the webhook accepted the test message; you will receive it in the channel behind the URL. `False` means the variable is empty or the POST failed, and the printed line names the HTTP status or the connection error.
 
 The column guard fails closed: if a model table or column is absent from Gold, or the model
 TMDL files cannot be read, the run stops at `validate_gold_columns` and `power_bi_refresh`
@@ -308,7 +337,7 @@ Three interactive pages, built on the Gold star schema — a branded header, a d
 
 Create a `.env` file in the repo root (it is git-ignored) with your own credentials — never commit real secrets. `.env.example` is shipped with empty values; copy the template and fill in your actual values:
 
-Required variables: `NEON_HOST/PORT/DB/USER/PASSWORD`, `MINIO_ENDPOINT/ACCESS_KEY/SECRET_KEY`, `ICEBERG_CATALOG` / `ICEBERG_REST_URI` / `ICEBERG_WAREHOUSE` (defaulted in `docker-compose.yaml` to `lakehouse` / `http://iceberg-rest:8181` / `s3://hmd-lakehouse/warehouse`), `POSTGRES_USER/PASSWORD/DB` (Airflow metadata), `AIRFLOW_ADMIN_USERNAME` / `AIRFLOW_ADMIN_PASSWORD` (the UI account created by `airflow-init` — no default password is shipped, and `docker compose` refuses to start without it), `AIRFLOW_FERNET_KEY` (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`), and optionally `SMTP_*` for Airflow email alerts.
+Required variables: `NEON_HOST/PORT/DB/USER/PASSWORD`, `MINIO_ENDPOINT/ACCESS_KEY/SECRET_KEY`, `ICEBERG_CATALOG` / `ICEBERG_REST_URI` / `ICEBERG_WAREHOUSE` (defaulted in `docker-compose.yaml` to `lakehouse` / `http://iceberg-rest:8181` / `s3://hmd-lakehouse/warehouse`), `POSTGRES_USER/PASSWORD/DB` (Airflow metadata), `AIRFLOW_ADMIN_USERNAME` / `AIRFLOW_ADMIN_PASSWORD` (the UI account created by `airflow-init` — no default password is shipped, and `docker compose` refuses to start without it), `AIRFLOW_FERNET_KEY` (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`), and optionally `SMTP_*` for Airflow email alerts or `ALERT_WEBHOOK_URL` for a webhook alert on task failure (see [Failure alerts](#failure-alerts)).
 
 For the automated Power BI refresh (`power_bi_refresh` task), set `POWERBI_TENANT_ID`, `POWERBI_CLIENT_ID`, `POWERBI_DATASET_ID`, and a delegated credential — **not** a service principal, which Power BI refuses on *My workspace* (`403 API is not accessible for application`):
 
@@ -338,15 +367,23 @@ Publishing the corrected model is manual, because a semantic model cannot be dep
 
 Until step 2 is done the refresh API answers *"Unable to refresh the model because it references an unsupported data source"* — which is exactly what the `power_bi_refresh` task reports.
 
-The automated refresh runs as the **dataset owner** using delegated auth (see Getting Started). After the first successful run you can manage the Power BI *scheduled* refresh with `python scripts/powerbi_refresh_schedule.py --show` / `--enable --time HH:MM` / `--disable`, and inspect recent runs with `python scripts/powerbi_verify_refresh.py`. Both keep the rotated refresh-token chain healthy by writing the new token back to `.env`.
+The automated refresh runs as the **dataset owner** using delegated auth (see Getting Started). Keep the Power BI *scheduled* refresh **off**: `power_bi_refresh` is the only refresh path. The Power BI schedule runs on its own clock and does not know about `reconciliation_checks` or `validate_gold_columns`, so a scheduled refresh could publish bad Gold to the dashboard even when the DAG run stopped before its refresh. Turn the schedule off once and check it with:
+
+```bash
+python scripts/powerbi_refresh_schedule.py --disable
+python scripts/powerbi_refresh_schedule.py --show      # "enabled": false
+```
+
+Inspect recent refresh runs with `python scripts/powerbi_verify_refresh.py`. Both scripts keep the rotated refresh-token chain healthy by writing the new token back to `.env`.
 
 ## Reconciliation & Data Integrity
 
-`04_reconciliation_checks.py` runs after Gold and before `iceberg_maintenance` and the BI refresh, and independently re-verifies (not just trusts) the entire pipeline:
+`04_reconciliation_checks.py` runs after Gold and before `iceberg_maintenance` and the BI refresh, and independently re-verifies (not just trusts) the pipeline. When `NEON_*` is configured, it includes the Neon serving-table checks; when it is not, those checks are skipped with one clear message while the remaining checks continue:
 
 - **Bronze → Silver**: key-level accounting — every business key in the latest Bronze snapshot must be in Silver, or quarantined; row counts and money must balance against that key set
 - **Silver → Gold**: row counts, key parity, per-key value checksums of the copied business columns (so a corrupted non-monetary value fails with the mismatching keys named) and financial sums must match exactly (zero tolerance — this join is lossless by construction)
 - **Formula sanity**: `SUM(revenue_variance)` is independently recomputed as `SUM(billed_amount) - SUM(treatment_cost)` and compared against the stored value
+- **Soft-deleted keys and the billing cascade**: a key marked `deleted_at` in Silver, and every row that points at it (patients/doctors → appointments → treatments; the cascade stops before billing), must be absent from its Gold tables and from the Neon `public.*` serving tables; a deleted patient's live bills must still be present in `fact_billing` and `fact_billing_treatments` (Gold and Neon) with `patient_id = '-1'`; otherwise the run fails
 
 Any mismatch fails the Airflow task immediately, rather than allowing a silently incomplete dataset to reach the dashboard. The final gate before the refresh is `validate_gold_columns`, which checks that every semantic-model table and column exists in the Neon `public` serving tables.
 
@@ -374,7 +411,7 @@ GitHub Actions runs the same command on every push and pull request (`.github/wo
 - **"Capacity Utilization"** is reported as actual doctor workload (appointments, completions, cancellations, no-shows) rather than a percentage against a fixed capacity, since the source data has no explicit daily-capacity target per doctor.
 - **Power BI connectivity**: Power BI Desktop has no native connector for MinIO or generic S3-compatible storage. The Gold layer is therefore written twice — to MinIO (satisfying the lakehouse architecture requirement) and back to Neon Postgres, which is the serving layer Power BI reads through its native PostgreSQL connector. No local file export is produced, so there is no duplicate copy to keep in sync.
 
-A hard delete in the source does not propagate. There is no tombstone, no `is_deleted` column and no delete feed, so a deleted source row stays in Bronze, Silver, Gold and the Neon serving tables indefinitely. Removing a patient is a manual runbook in [docs/ERASURE.md](docs/ERASURE.md), and that runbook now publishes the change to Neon itself.
+- **Deletes are soft deletes**: a normal `DELETE` on a `raw.*` table is cancelled by the `BEFORE DELETE` trigger from `scripts/migrations/002_raw_soft_delete.sql`, which sets `deleted_at` and bumps `updated_at`. The next DAG run carries the flagged row through Bronze and Silver. Deleting a patient or a doctor removes its row and its appointments and treatments from Gold and the Neon serving tables; `04_reconciliation_checks.py` fails if any of those keys is still present. **Billing survives a delete**: the cascade stops at treatments, because a bill is a financial record and historical revenue must not change retroactively. A live billing row of a deleted patient stays in `fact_billing` and `fact_billing_treatments` (Gold and Neon) with `patient_id = '-1'`, the same unknown-member sentinel the erasure path uses; its amount, dates and every other column stay exactly as they were. Such a billing row is attributed to the unknown member, not to a real patient, and `'-1'` is not a row in `dim_patients`. An update to a deleted row keeps `deleted_at`, so the row stays deleted. A hard delete that bypasses the trigger (`TRUNCATE`, or a delete with triggers disabled) still does not propagate, and Bronze and Silver keep the deleted row. Removing a person's PII from every layer is the manual runbook in [docs/ERASURE.md](docs/ERASURE.md), and that runbook publishes the change to Neon itself.
 
 ## Privacy and PII
 
@@ -404,9 +441,12 @@ the layers as isolated.
 
 ### Erasure
 
-Deleting a row in the source does not propagate to Iceberg by itself. Patient erasure is a
-manual runbook ([docs/ERASURE.md](docs/ERASURE.md)), not a DAG task: run
-`python scripts/09_erase_patient.py <patient_id>` to delete the patient from Bronze, Silver
-and `dim_patients`, point fact rows at the `-1` sentinel so money totals survive, then expire
-snapshots with `python scripts/07_iceberg_maintenance.py --older-than-days 0` so time travel
-cannot restore the erased row. Snapshot expiration is irreversible.
+A normal `DELETE` in the source is a soft delete (see Known Limitations). Erasure removes a
+person's PII completely, including the raw rows that Bronze and Silver keep: it is a
+manual runbook ([docs/ERASURE.md](docs/ERASURE.md)), not a DAG task. Run
+`python scripts/09_erase_patient.py <patient_id>`: it scrubs the patient's `raw.patients`
+row (PII columns set to `NULL`, `deleted_at` set, `updated_at` bumped — so the next extract
+cannot bring the PII back), deletes the patient from Bronze, Silver and `dim_patients`,
+points fact rows at the `-1` sentinel so money totals survive, and publishes the change to
+Neon. Then expire snapshots with `python scripts/07_iceberg_maintenance.py --older-than-days 0`
+so time travel cannot restore the erased row. Snapshot expiration is irreversible.

@@ -123,6 +123,17 @@ WATERMARK_COLUMN = "updated_at"
 WATERMARK_ALIAS = "_source_updated_at"
 WATERMARKS_TABLE = "_watermarks"
 
+# Soft delete: `scripts/migrations/002_raw_soft_delete.sql` adds this column to
+# every raw table with a BEFORE DELETE trigger that fills it and cancels the
+# delete. Bronze and Silver carry it; Gold and the Neon serving tables exclude
+# deleted keys (`deleted_key_sets` below).
+DELETED_COLUMN = "deleted_at"
+
+# Unknown-member sentinel: a billing row whose patient was deleted (soft delete
+# or erasure) keeps its money under this patient key. It is never a row in
+# dim_patients.
+UNKNOWN_PATIENT_ID = "-1"
+
 
 def _sql_timestamp(value):
     """Render a datetime/ISO string as a timezone-free UTC SQL timestamp."""
@@ -133,17 +144,20 @@ def _sql_timestamp(value):
     return value.strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
-def source_query(table_name, since=None, until=None, include_watermark=False):
+def source_query(table_name, since=None, until=None, include_watermark=False, include_deleted_at=False):
     """SELECT the canonical raw columns for one logical source table.
 
     ``since``/``until`` bound the extract to ``updated_at >= since AND updated_at < until``.
     ``until`` is the source database's clock captured before the run, so the window advances on
     every run even when every row in the table shares one ``updated_at`` value.
+    ``include_deleted_at`` projects the soft-delete flag from migration 002.
     """
     relation, columns = SOURCE_MAPPING[table_name]
     projection = ", ".join(f'{expr} AS "{col}"' for col, expr in columns.items())
     if include_watermark:
         projection = f'{projection}, "{WATERMARK_COLUMN}" AS "{WATERMARK_ALIAS}"'
+    if include_deleted_at:
+        projection = f'{projection}, "{DELETED_COLUMN}" AS "{DELETED_COLUMN}"'
 
     query = f'SELECT {projection} FROM "{SOURCE_SCHEMA}"."{relation}"'
     conditions = []
@@ -407,10 +421,29 @@ def latest_bronze(spark, table_name, pk_col, run_id=None):
     )
 
 
+def _add_missing_columns(spark, target, schema):
+    existing_columns = {
+        field.name.casefold() for field in spark.table(target).schema.fields
+    }
+    for field in schema.fields:
+        column_key = field.name.casefold()
+        if column_key in existing_columns:
+            continue
+        escaped_name = field.name.replace("`", "``")
+        spark.sql(
+            f"ALTER TABLE {target} ADD COLUMN `{escaped_name}` "
+            f"{field.dataType.simpleString()}"
+        )
+        existing_columns.add(column_key)
+
+
 def append_table(spark, df, namespace, name, partition_by=None, merge_schema=True):
-    """Append a batch to Bronze. Creates the table on first write."""
+    """Append a batch, adding incoming columns to an existing table when enabled."""
     target = qualified(namespace, name)
     exists = table_exists(spark, namespace, name)
+
+    if exists and merge_schema:
+        _add_missing_columns(spark, target, df.schema)
 
     writer = df.writeTo(target).using("iceberg")
     if merge_schema:
@@ -443,20 +476,16 @@ def upsert_table(spark, df, namespace, name, pk_cols, partition_by=None, delete_
 
     target = qualified(namespace, name)
     source = df.dropDuplicates(pk_cols)
-    existing = table_columns(spark, namespace, name) if table_exists(spark, namespace, name) else None
+    exists = table_exists(spark, namespace, name)
 
-    if not existing:
+    if not exists:
         writer = source.writeTo(target).using("iceberg")
         if partition_by is not None:
             writer = writer.partitionedBy(partition_by)
         writer.create()
         return "created (first load)"
 
-    if existing != list(df.columns):
-        # Schema evolved (e.g. a column added in Silver) — rebuild once, then
-        # MERGE INTO resumes on the next run.
-        source.writeTo(target).using("iceberg").createOrReplace()
-        return "schema rebuilt (full reload once)"
+    _add_missing_columns(spark, target, source.schema)
 
     if delete_scope_df is not None:
         pk = pk_cols[0]
@@ -616,3 +645,133 @@ def changed_keys(spark, table_name, run_id, namespace=SILVER):
         .distinct()
     )
     return None if keys.limit(1).count() == 0 else keys
+
+
+# ---------------------------------------------------------------------------
+# Soft delete: which keys are deleted, and which rows must leave Gold
+# ---------------------------------------------------------------------------
+def exclude_deleted_keys(df, pk_col, deleted_keys):
+    """Drop rows whose business key is a soft-deleted key (``_key`` frame)."""
+    if deleted_keys is None or pk_col not in df.columns:
+        return df
+    return df.join(
+        deleted_keys.select(F.col("_key").cast("string").alias("__deleted_key")),
+        F.col(pk_col).cast("string") == F.col("__deleted_key"),
+        "left_anti",
+    )
+
+
+def attribute_to_unknown_patient(df, deleted_patient_keys):
+    """Point billing rows of soft-deleted patients at the unknown member.
+
+    Billing survives a patient delete, so its ``patient_id`` is replaced with
+    ``UNKNOWN_PATIENT_ID`` (``-1``) where the patient is soft-deleted. Every
+    other column (amount, dates, keys, statuses) is left exactly as it was.
+    """
+    if deleted_patient_keys is None or "patient_id" not in df.columns:
+        return df
+    flagged = (
+        deleted_patient_keys.select(
+            F.col("_key").cast("string").alias("__deleted_patient")
+        )
+        .distinct()
+        .withColumn("__patient_deleted", F.lit(True))
+    )
+    return (
+        df.join(
+            flagged,
+            F.col("patient_id").cast("string") == F.col("__deleted_patient"),
+            "left",
+        )
+        .withColumn(
+            "patient_id",
+            F.when(
+                F.col("__patient_deleted").isNotNull(),
+                F.lit(UNKNOWN_PATIENT_ID),
+            ).otherwise(F.col("patient_id")),
+        )
+        .drop("__deleted_patient", "__patient_deleted")
+    )
+
+
+def _referencing_keys(rows, pk_col, fk_col, parent_keys):
+    """Keys of ``rows`` whose ``fk_col`` points at one of ``parent_keys``."""
+    if rows is None or parent_keys is None or fk_col not in rows.columns:
+        return None
+    hit = rows.join(
+        parent_keys.select(F.col("_key").cast("string").alias("__parent_key")),
+        F.col(fk_col).cast("string") == F.col("__parent_key"),
+        "left_semi",
+    )
+    return hit.select(F.col(pk_col).cast("string").alias("_key")).distinct()
+
+
+def _combine_keys(*frames):
+    result = None
+    for frame in frames:
+        if frame is None:
+            continue
+        normalized = frame.select(F.col("_key").cast("string").alias("_key"))
+        result = normalized if result is None else result.union(normalized)
+    return result.distinct() if result is not None else None
+
+
+def deleted_key_sets(spark, namespace=SILVER):
+    """Soft-deleted business keys per source table, with referential cascade.
+
+    A Silver row with ``deleted_at`` set is deleted. Its key also propagates to
+    the rows that point at it:
+
+        patients / doctors -> appointments -> treatments
+
+    The cascade stops at treatments. Billing is a financial record and keeps
+    its rows when a patient, doctor, appointment or treatment is deleted; only
+    a bill whose own row is marked deleted is removed (``billing`` holds own
+    deleted bills only). A surviving bill of a deleted patient is attributed to
+    the unknown member by ``attribute_to_unknown_patient``.
+
+    Returns ``{table: DataFrame(_key string)}``; a frame is empty when the Silver
+    table has no ``deleted_at`` column or no deleted rows. ``_key`` is that
+    table's own business key (string).
+    """
+    rows = {}
+    own = {}
+    for table in SOURCE_TABLES:
+        df = None
+        if table_exists(spark, namespace, table):
+            df = spark.table(qualified(namespace, table))
+        rows[table] = df
+        if df is not None and DELETED_COLUMN in df.columns:
+            own[table] = (
+                df.filter(F.col(DELETED_COLUMN).isNotNull())
+                .select(F.col(PRIMARY_KEYS[table]).cast("string").alias("_key"))
+                .distinct()
+            )
+        else:
+            own[table] = None
+
+    deleted = {"patients": own["patients"], "doctors": own["doctors"]}
+    deleted["appointments"] = _combine_keys(
+        own["appointments"],
+        _referencing_keys(rows["appointments"], PRIMARY_KEYS["appointments"], "patient_id", deleted["patients"]),
+        _referencing_keys(rows["appointments"], PRIMARY_KEYS["appointments"], "doctor_id", deleted["doctors"]),
+    )
+    deleted["treatments"] = _combine_keys(
+        own["treatments"],
+        _referencing_keys(rows["treatments"], PRIMARY_KEYS["treatments"], "appointment_id", deleted["appointments"]),
+    )
+    # Billing is NOT part of the cascade: a deleted patient, doctor,
+    # appointment or treatment never removes a bill. Only a bill marked deleted
+    # at the source itself leaves Gold and Neon.
+    deleted["billing"] = own["billing"]
+
+    empty = None
+    result = {}
+    for table in SOURCE_TABLES:
+        frame = deleted.get(table)
+        if frame is None:
+            if empty is None:
+                empty = spark.createDataFrame([], "_key string")
+            frame = empty
+        result[table] = frame
+    return result

@@ -13,6 +13,61 @@ from airflow import DAG
 from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
 
+def notify_failure(context):
+    """Post a failure alert to ALERT_WEBHOOK_URL when it is set.
+
+    The body is JSON with a ``text`` field, which Slack incoming webhooks,
+    Mattermost and Google Chat accept. When ALERT_WEBHOOK_URL is empty nothing
+    is sent and False is returned. A failed POST is only printed: the task has
+    already failed with its real error, and the alert must not replace it.
+    """
+    webhook_url = os.getenv("ALERT_WEBHOOK_URL")
+    if not webhook_url:
+        return False
+
+    ti = context.get("task_instance")
+    dag_id = (
+        getattr(context.get("dag"), "dag_id", None)
+        or context.get("dag_id")
+        or os.getenv("AIRFLOW_CTX_DAG_ID", "hmd_medallion_etl_pipeline")
+    )
+    task_id = getattr(ti, "task_id", None) or context.get("task_id") or "unknown"
+    run_id = getattr(ti, "run_id", None) or context.get("run_id") or "unknown"
+    log_url = getattr(ti, "log_url", None) or context.get("log_url") or ""
+    exception = context.get("exception")
+    if exception is not None:
+        error = f"{type(exception).__name__}: {exception}"
+    else:
+        error = "no exception in context"
+
+    lines = [
+        f"Airflow task failed: {dag_id}.{task_id}",
+        f"run: {run_id}",
+        f"error: {error}",
+    ]
+    if log_url:
+        lines.append(f"log: {log_url}")
+    payload = {
+        "text": "\n".join(lines),
+        "dag_id": dag_id,
+        "task_id": task_id,
+        "run_id": run_id,
+        "error": error,
+        "log_url": log_url,
+    }
+
+    try:
+        response = requests.post(webhook_url, json=payload, timeout=10)
+    except requests.RequestException as exc:
+        print(f"⚠️ Failure alert could not be sent: {type(exc).__name__}")
+        return False
+    if response.status_code >= 400:
+        print(f"⚠️ Failure alert rejected: HTTP {response.status_code}")
+        return False
+    print("✅ Failure alert sent")
+    return True
+
+
 # Default Retries and Scheduling Config
 default_args = {
     "owner": "Mo Amer",
@@ -21,6 +76,8 @@ default_args = {
     "email": ["mo.abdo.amer123@gmail.com"],   
     "email_on_failure": True,                  
     "email_on_retry": False,
+    # Webhook alert when a task finally fails; email_on_failure needs SMTP_* set.
+    "on_failure_callback": notify_failure,
     "retries": 3,
     "retry_delay": timedelta(minutes=1),
     "retry_exponential_backoff": True,

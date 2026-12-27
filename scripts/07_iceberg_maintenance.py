@@ -22,21 +22,17 @@ import lakehouse_io as lh
 
 
 def rewrite_files(spark, target, target_file_size_bytes):
-    try:
-        rows = spark.sql(
-            f"""
-            CALL {lh.CATALOG}.system.rewrite_data_files(
-                table => '{target}',
-                options => map(
-                    'min-input-files', '2',
-                    'target-file-size-bytes', '{target_file_size_bytes}'
-                )
+    rows = spark.sql(
+        f"""
+        CALL {lh.CATALOG}.system.rewrite_data_files(
+            table => '{target}',
+            options => map(
+                'min-input-files', '2',
+                'target-file-size-bytes', '{target_file_size_bytes}'
             )
-            """
-        ).collect()
-    except Exception as e:
-        print(f"      ⚠️  rewrite_data_files skipped: {e}")
-        return
+        )
+        """
+    ).collect()
 
     if not rows:
         print("      ℹ️  rewrite_data_files: nothing to compact")
@@ -50,19 +46,16 @@ def rewrite_files(spark, target, target_file_size_bytes):
 
 
 def expire_snapshots(spark, target, older_than, retain_last):
-    try:
-        spark.sql(
-            f"""
-            CALL {lh.CATALOG}.system.expire_snapshots(
-                table => '{target}',
-                older_than => TIMESTAMP '{older_than.strftime('%Y-%m-%d %H:%M:%S')}',
-                retain_last => {retain_last}
-            )
-            """
+    spark.sql(
+        f"""
+        CALL {lh.CATALOG}.system.expire_snapshots(
+            table => '{target}',
+            older_than => TIMESTAMP '{older_than.strftime('%Y-%m-%d %H:%M:%S')}',
+            retain_last => {retain_last}
         )
-        print(f"      ✅ expire_snapshots: older than {older_than:%Y-%m-%d %H:%M} (keep last {retain_last})")
-    except Exception as e:
-        print(f"      ⚠️  expire_snapshots skipped: {e}")
+        """
+    )
+    print(f"      ✅ expire_snapshots: older than {older_than:%Y-%m-%d %H:%M} (keep last {retain_last})")
 
 
 def main():

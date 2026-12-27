@@ -18,7 +18,12 @@ Design rules:
   * MERGE INTO on the business key instead of a full overwrite;
   * billing pre-aggregated to treatment grain before any join;
   * monetary measures live only in facts, never in dimensions;
-  * table grain/type documented in GOLD_TABLE_SPECS.
+  * table grain/type documented in GOLD_TABLE_SPECS;
+  * soft-deleted keys (and rows that point at them) are excluded from every
+    Gold table and removed from Neon by the same scoped-delta publish; the
+    cascade stops at treatments. Billing rows survive a patient/doctor/
+    appointment/treatment delete and are attributed to the unknown member
+    (`patient_id = '-1'`), so historical revenue never changes.
 """
 
 import lakehouse_io as lh
@@ -304,12 +309,61 @@ def publish_to_neon_atomic(df, table_name, pk_col=None, stale_keys=None, full_df
     }
 
 
-def write_gold_table(df, table_name, delete_scope_df=None):
+def _has_rows(df):
+    return df is not None and df.limit(1).count() > 0
+
+
+def live_silver(spark, table_name, deleted):
+    """Silver rows that are alive: soft-deleted keys (and their cascade) removed."""
+    return lh.exclude_deleted_keys(
+        spark.table(lh.qualified(lh.SILVER, table_name)),
+        lh.PRIMARY_KEYS[table_name],
+        deleted.get(table_name),
+    )
+
+
+def gold_delete_scope(spark, gold_table, pk_col, changed, deleted):
+    """Keys this Gold write may delete: changed keys plus soft-deleted keys.
+
+    ``changed`` is the run's changed-key scope (None on a full load). ``deleted``
+    is the effective soft-delete key frame from ``lh.deleted_key_sets``. On a
+    full load that has deleted keys the scope also holds the keys already in the
+    Gold table, so a row that is no longer live is deleted instead of left behind.
+    """
+    deleted_frame = None
+    if deleted is not None:
+        deleted_frame = deleted.select(F.col("_key").cast("string").alias("_key")).distinct()
+    if changed is not None:
+        scope = changed.select(F.col("_key").cast("string").alias("_key")).distinct()
+        if deleted_frame is not None:
+            scope = scope.union(deleted_frame).distinct()
+        return scope
+    if deleted_frame is None or not _has_rows(deleted_frame):
+        return None
+    scope = deleted_frame
+    if lh.table_exists(spark, lh.GOLD, gold_table):
+        existing = (
+            spark.table(lh.qualified(lh.GOLD, gold_table))
+            .select(F.col(pk_col).cast("string").alias("_key"))
+            .distinct()
+        )
+        scope = scope.union(existing).distinct()
+    return scope
+
+
+def write_gold_table(df, table_name, delete_scope_df=None, deleted_keys=None):
     """
     One Gold sink, one write path: the Iceberg table is the system of record,
     Neon is the Power BI serving copy updated with the same scoped delta.
+
+    Soft-deleted keys are absent from ``df`` and included in the delete scope,
+    so the same scoped-delta path removes them from Gold and from Neon
+    (``stale_keys`` -> ``publish_to_neon_atomic``).
     """
     pk_col = GOLD_TABLE_SPECS[table_name]["pk"]
+    delete_scope_df = gold_delete_scope(
+        spark, table_name, pk_col, delete_scope_df, deleted_keys
+    )
 
     df = df.cache()
     row_count = df.count()  # counted once, reused for every sink
@@ -392,10 +446,18 @@ def build_fact_treatments(df_treatments, appointments):
     )
 
 
-def build_fact_billing(df_billing, df_treatments, appointments):
+def build_fact_billing(df_billing, df_treatments, appointments, deleted_patients=None):
+    """Bill-grain fact.
+
+    Billing survives a deleted patient: the row stays, its ``patient_id``
+    becomes the unknown member (``-1``), and amount, dates and every other
+    column stay exactly as they were. ``df_treatments`` holds all Silver
+    treatments, so ``doctor_id`` is kept even when the treatment left Gold.
+    """
     lookup = appointment_dimension_lookup(appointments)
+    bills = lh.attribute_to_unknown_patient(df_billing, deleted_patients)
     return (
-        df_billing.alias("bil")
+        bills.alias("bil")
         .join(
             df_treatments.select(
                 F.col("treatment_id").alias("_trt_id"),
@@ -424,10 +486,13 @@ def build_fact_billing(df_billing, df_treatments, appointments):
     )
 
 
-def build_fact_billing_treatments(df_billing, df_treatments, appointments):
+def build_fact_billing_treatments(df_billing, df_treatments, appointments, deleted_patients=None):
+    """Bill-grain fact with treatment keys; billing survives a patient delete
+    under the unknown member (``patient_id = '-1'``), same as fact_billing."""
     lookup = appointment_dimension_lookup(appointments)
+    bills = lh.attribute_to_unknown_patient(df_billing, deleted_patients)
     return (
-        df_billing.alias("bil")
+        bills.alias("bil")
         .join(
             df_treatments.alias("trt"),
             F.col("bil.treatment_id") == F.col("trt.treatment_id"),
@@ -500,18 +565,24 @@ def build_fact_treatment_financials(df_treatments, df_billing, appointments):
     )
 
 
-def build_fact_frames(spark, df_treatments, df_billing):
+def build_fact_frames(spark, df_treatments, df_billing, deleted_patients=None):
     """Build the four facts that need appointment patient/doctor references.
 
     The lookup reads the FULL Silver appointments table, while the caller keeps
-    each fact's MERGE scope on the changed keys only.
+    each fact's MERGE scope on the changed keys only. Billing facts also read
+    the FULL Silver treatments table: a bill whose patient or treatment was
+    deleted survives and keeps its appointment_id/doctor_id. ``deleted_patients``
+    is the soft-deleted patient key frame; their bills get patient_id '-1'.
     """
     appointments = spark.table(lh.qualified(lh.SILVER, "appointments"))
+    all_treatments = spark.table(lh.qualified(lh.SILVER, "treatments"))
     return {
         "fact_treatments": build_fact_treatments(df_treatments, appointments),
-        "fact_billing": build_fact_billing(df_billing, df_treatments, appointments),
+        "fact_billing": build_fact_billing(
+            df_billing, all_treatments, appointments, deleted_patients
+        ),
         "fact_billing_treatments": build_fact_billing_treatments(
-            df_billing, df_treatments, appointments
+            df_billing, all_treatments, appointments, deleted_patients
         ),
         "fact_treatment_financials": build_fact_treatment_financials(
             df_treatments, df_billing, appointments
@@ -533,18 +604,22 @@ def main():
     print("Reading Silver layer Iceberg tables...")
     run_id = os.getenv("AIRFLOW_CTX_DAG_RUN_ID")
     chg = {t: lh.changed_keys(spark, t, run_id) for t in lh.SOURCE_TABLES}
+    # Soft-deleted keys (plus rows pointing at them; the cascade stops at
+    # treatments) are excluded from Gold and removed through the delete scope.
+    # Billing rows are never cascaded: a deleted patient's bills survive.
+    deleted = lh.deleted_key_sets(spark)
+    deleted_patients = deleted.get("patients")
 
     def scoped(df, pk, keys):
         if keys is None:
             return df                                   # first run / manual run: full load
         return df.join(keys, df[pk] == F.col("_key"), "left_semi")
 
-    df_patients     = scoped(spark.table(lh.qualified(lh.SILVER, "patients")),     "patient_id",     chg["patients"])
-    df_doctors      = scoped(spark.table(lh.qualified(lh.SILVER, "doctors")),      "doctor_id",      chg["doctors"])
-    df_appointments = scoped(spark.table(lh.qualified(lh.SILVER, "appointments")), "appointment_id", chg["appointments"])
-    df_treatments   = scoped(spark.table(lh.qualified(lh.SILVER, "treatments")),   "treatment_id",   chg["treatments"])
+    df_patients     = scoped(live_silver(spark, "patients", deleted),     "patient_id",     chg["patients"])
+    df_doctors      = scoped(live_silver(spark, "doctors", deleted),      "doctor_id",      chg["doctors"])
+    df_appointments = scoped(live_silver(spark, "appointments", deleted), "appointment_id", chg["appointments"])
 
-    billing_silver = spark.table(lh.qualified(lh.SILVER, "billing"))
+    billing_silver = live_silver(spark, "billing", deleted)
     trt_keys = chg["treatments"]
     if chg["billing"] is not None:
         billed_treatments = (
@@ -554,6 +629,32 @@ def main():
         )
         trt_keys = (billed_treatments if trt_keys is None
                     else trt_keys.union(billed_treatments).distinct())
+    # A deleted bill changes the treatment money totals, so the treatment facts
+    # must be recomputed for that bill's treatment as well.
+    deleted_billing = deleted.get("billing")
+    if trt_keys is not None and _has_rows(deleted_billing):
+        deleted_bill_treatments = (
+            spark.table(lh.qualified(lh.SILVER, "billing"))
+            .join(deleted_billing, F.col("bill_id").cast("string") == F.col("_key"), "left_semi")
+            .select(F.col("treatment_id").cast("string").alias("_key")).distinct()
+        )
+        trt_keys = trt_keys.union(deleted_bill_treatments).distinct()
+    # A deleted patient's bills survive under the unknown member (-1), so their
+    # treatments must be in the scoped billing delta too; otherwise an
+    # incremental run would leave the old patient_id in Gold and Neon.
+    if trt_keys is not None and _has_rows(deleted_patients):
+        billed_by_deleted_patients = (
+            billing_silver
+            .join(
+                deleted_patients.select(F.col("_key").cast("string").alias("_key")),
+                F.col("patient_id").cast("string") == F.col("_key"),
+                "left_semi",
+            )
+            .select(F.col("treatment_id").cast("string").alias("_key"))
+            .distinct()
+        )
+        trt_keys = trt_keys.union(billed_by_deleted_patients).distinct()
+    df_treatments = scoped(live_silver(spark, "treatments", deleted), "treatment_id", trt_keys)
     # ALL bills of an affected treatment are needed: the allocation divisor is the bill count.
     df_billing = scoped(billing_silver, "treatment_id", trt_keys)
 
@@ -664,22 +765,22 @@ def main():
     # 6-9. Facts that derive patient_id/doctor_id from appointments. The
     # appointment lookup inside build_fact_frames reads the FULL Silver table;
     # the MERGE scope below stays on the keys this run changed.
-    fact_frames = build_fact_frames(spark, df_treatments, df_billing)
+    fact_frames = build_fact_frames(spark, df_treatments, df_billing, deleted_patients)
     fact_treatments = fact_frames["fact_treatments"]
     fact_billing = fact_frames["fact_billing"]
     fact_billing_treatments = fact_frames["fact_billing_treatments"]
     fact_treatment_financials = fact_frames["fact_treatment_financials"]
 
     tables_to_write = [
-        (dim_patients, "dim_patients", chg["patients"]),
-        (dim_doctors, "dim_doctors", chg["doctors"]),
-        (dim_treatments, "dim_treatments", trt_keys),
-        (dim_date, "dim_date", None),
-        (fact_appointments, "fact_appointments", chg["appointments"]),
-        (fact_treatments, "fact_treatments", trt_keys),
-        (fact_billing, "fact_billing", chg["billing"]),
-        (fact_billing_treatments, "fact_billing_treatments", chg["billing"]),
-        (fact_treatment_financials, "fact_treatment_financials", trt_keys),
+        (dim_patients, "dim_patients", chg["patients"], "patients"),
+        (dim_doctors, "dim_doctors", chg["doctors"], "doctors"),
+        (dim_treatments, "dim_treatments", trt_keys, "treatments"),
+        (dim_date, "dim_date", None, None),
+        (fact_appointments, "fact_appointments", chg["appointments"], "appointments"),
+        (fact_treatments, "fact_treatments", trt_keys, "treatments"),
+        (fact_billing, "fact_billing", chg["billing"], "billing"),
+        (fact_billing_treatments, "fact_billing_treatments", chg["billing"], "billing"),
+        (fact_treatment_financials, "fact_treatment_financials", trt_keys, "treatments"),
     ]
     tables_to_write = [entry for entry in tables_to_write if entry[0] is not None]
 
@@ -687,8 +788,13 @@ def main():
     # Commits are sequential: every commit goes through the shared REST catalog,
     # whose metadata backend is a single SQLite database, so concurrent commits
     # fail with SQLITE_BUSY / CommitStateUnknownException.
-    for df, table_name, scope in tables_to_write:
-        write_gold_table(df, table_name, delete_scope_df=scope)
+    for df, table_name, scope, deleted_table in tables_to_write:
+        write_gold_table(
+            df,
+            table_name,
+            delete_scope_df=scope,
+            deleted_keys=deleted.get(deleted_table) if deleted_table else None,
+        )
 
     print("\n" + "=" * 50)
     print("GOLD LAYER PIPELINE COMPLETED SUCCESSFULLY!")
