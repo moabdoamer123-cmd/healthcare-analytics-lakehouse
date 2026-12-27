@@ -125,7 +125,9 @@ Every table keeps its Bronze lineage columns (`_ingested_at`,
 source table has `updated_at`; `deleted_at` when the source table has the
 soft-delete column); the columns below are the source columns plus the derived
 ones. A soft-deleted row stays in Silver with `deleted_at` set; Gold and the
-Neon serving tables exclude deleted keys and the rows that point at them.
+Neon serving tables exclude deleted keys and the rows that point at them
+(patients/doctors → appointments → treatments). The cascade stops there:
+billing rows survive under the unknown member (see section 5).
 
 ### `lakehouse.silver.patients`
 
@@ -265,6 +267,15 @@ Free-text `reason_for_visit` is not included (BR-32).
 `bill_id`, `patient_id`, `treatment_id`, `doctor_id`, `date_key`,
 `payment_method`, `payment_status`, `billed_amount`, `billing_status`,
 `is_paid`.
+
+**Deleted patients:** the delete cascade stops at treatments, so billing rows
+survive a deleted patient, doctor, appointment or treatment. A live billing row
+whose patient was soft-deleted stays in `fact_billing` and
+`fact_billing_treatments` (Gold and Neon) with `patient_id = '-1'`; the row is
+attributed to the unknown member, the same sentinel the erasure path uses.
+`'-1'` is not a row in `dim_patients`. The amount, dates and every other
+billing column stay exactly as they were, because billing is a financial
+record and historical revenue must not change retroactively.
 
 ### `fact_billing_treatments` — one row per bill (billed money only)
 

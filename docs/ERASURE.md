@@ -8,12 +8,17 @@ Use this runbook for the PII case only: **removing a person entirely** from ever
 including the raw rows that Bronze and Silver keep. Normal record deletes go through the
 scheduled soft-delete path instead: `scripts/migrations/002_raw_soft_delete.sql` turns a
 `DELETE` on `raw.<table>` into a soft delete (`deleted_at` set, `updated_at` bumped), and
-the next DAG run removes that key from Gold and from the Neon serving tables. That path
-keeps the rest of the row history in Bronze and Silver, so it is not an erasure.
+the next DAG run removes that key (and the rows that point at it: appointments and
+treatments) from Gold and from the Neon serving tables. That path keeps the rest of the
+row history in Bronze and Silver, so it is not an erasure. The cascade stops before
+billing: a live bill of a deleted patient stays in `fact_billing` and
+`fact_billing_treatments` with `patient_id = '-1'`, the same unknown-member sentinel
+used here, so its amount, dates and other columns never change.
 
 ## Why a runbook is needed
 
-- A soft delete removes the row from Gold and Neon but leaves its raw PII rows in Bronze
+- A soft delete removes the patient, appointment and treatment rows from Gold and Neon
+  (billing rows stay under `'-1'`) but leaves its raw PII rows in Bronze
   and Silver, and Iceberg snapshots keep every earlier version. Only this runbook removes
   the identity from every layer and expires the snapshots.
 - The same `patient_id` identifies a patient across Bronze, Silver, quarantine,

@@ -138,7 +138,7 @@ class TestSourceQuery:
 
 
 class TestDeletedKeySets:
-    def test_patient_delete_cascades_to_appointments_treatments_and_billing(
+    def test_patient_delete_cascades_to_appointments_and_treatments_but_not_billing(
         self, spark, lakehouse_io, catalog, monkeypatch
     ):
         _register_views(spark, lakehouse_io, catalog)
@@ -153,7 +153,30 @@ class TestDeletedKeySets:
         assert keys("doctors") == set()
         assert keys("appointments") == {"A1"}
         assert keys("treatments") == {"T1"}
-        assert keys("billing") == {"B1"}
+        # Billing is a financial record: the cascade stops at treatments.
+        assert keys("billing") == set()
+
+    def test_a_bill_marked_deleted_itself_is_still_removed(
+        self, spark, lakehouse_io, catalog, monkeypatch
+    ):
+        _register_views(spark, lakehouse_io, catalog)
+        billing = spark.createDataFrame(
+            [
+                ("B1", "P2", "T2", datetime(2026, 1, 6, 12, 0, 0), "Card", "Paid", 200.0,
+                 "STANDARD_BILL", datetime(2026, 12, 27, 1, 0, 0)),
+                ("B2", "P2", "T2", datetime(2026, 1, 6, 12, 0, 0), "Card", "Paid", 50.0,
+                 "STANDARD_BILL", None),
+            ],
+            "bill_id string, patient_id string, treatment_id string, bill_date timestamp, "
+            "payment_method string, payment_status string, amount double, "
+            "billing_status string, deleted_at timestamp",
+        )
+        catalog.register(lakehouse_io.SILVER, "billing", billing)
+        _install_lakehouse(monkeypatch, lakehouse_io, catalog)
+
+        deleted = lakehouse_io.deleted_key_sets(spark)
+
+        assert {row["_key"] for row in deleted["billing"].collect()} == {"B1"}
 
 
 class TestUpdateAfterDeleteIsIgnored:
@@ -223,13 +246,18 @@ class TestGoldExcludesDeletedKeys:
 
         assert {r["patient_id"] for r in live_patients.collect()} == {"P2"}
         assert {r["treatment_id"] for r in live_treatments.collect()} == {"T2"}
-        assert {r["bill_id"] for r in live_billing.collect()} == {"B2"}
+        # Billing survives: both bills stay in the live billing frame.
+        assert {r["bill_id"] for r in live_billing.collect()} == {"B1", "B2"}
 
-        facts = gold.build_fact_frames(spark, live_treatments, live_billing)
+        facts = gold.build_fact_frames(spark, live_treatments, live_billing, deleted["patients"])
         assert {r["treatment_id"] for r in facts["fact_treatments"].collect()} == {"T2"}
         assert {r["treatment_id"] for r in facts["fact_treatment_financials"].collect()} == {"T2"}
-        assert {r["bill_id"] for r in facts["fact_billing"].collect()} == {"B2"}
-        assert {r["bill_id"] for r in facts["fact_billing_treatments"].collect()} == {"B2"}
+        assert {r["bill_id"] for r in facts["fact_billing"].collect()} == {"B1", "B2"}
+        assert {r["bill_id"] for r in facts["fact_billing_treatments"].collect()} == {"B1", "B2"}
+
+        billing_rows = {r["bill_id"]: r for r in facts["fact_billing"].collect()}
+        assert billing_rows["B1"]["patient_id"] == "-1"
+        assert billing_rows["B2"]["patient_id"] == "P2"
 
         # Existing Gold still holds the deleted patient; the write removes it
         # from Gold and from the Neon serving table (stale_keys).
@@ -370,3 +398,5 @@ class TestDeletedKeyReconciliation:
 
         assert violations == {}
         assert reconciliation.CHECKS_FAILED == []
+
+

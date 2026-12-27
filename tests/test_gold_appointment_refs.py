@@ -36,7 +36,8 @@ def test_treatment_change_without_appointment_change_keeps_patient_and_doctor(
         BILL_SCHEMA,
     )
 
-    catalog.register(gold.lh.SILVER, "appointments", appointments).install(
+    catalog.register(gold.lh.SILVER, "appointments", appointments)
+    catalog.register(gold.lh.SILVER, "treatments", treatments).install(
         monkeypatch, gold
     )
     facts = gold.build_fact_frames(spark, treatments, billing)

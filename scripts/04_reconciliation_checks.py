@@ -13,11 +13,14 @@ The Bronze -> Silver check is key-level, not a row count: every business key in
 the latest Bronze snapshot must be accounted for exactly once, either in Silver
 or in quarantine. Row counts are then cross-checked against that accounting.
 
-Soft deletes: Silver keeps a row with `deleted_at` set, Gold and the Neon
-serving tables exclude deleted keys (and rows that point at them). The
-Silver -> Gold checks compare Gold with the same live Silver view, and a
-deleted key that is still present in Gold or in a Neon `public.*` serving table
-fails the run.
+Soft deletes: Silver keeps a row with `deleted_at` set. Gold and the Neon
+serving tables exclude deleted keys; the cascade runs patients/doctors ->
+appointments -> treatments and stops there. Billing survives: a live bill of a
+deleted patient stays in `fact_billing` and `fact_billing_treatments` with
+`patient_id = '-1'` (the unknown member), and every other billing column is
+unchanged. The Silver -> Gold checks compare Gold with the same live Silver
+view (billing with that attribution), and a deleted key that is still present
+in Gold or in a Neon `public.*` serving table fails the run.
 """
 
 import os
@@ -51,13 +54,19 @@ def live_silver(spark, table_name, deleted=None):
     """Silver rows Gold is expected to hold: soft-deleted keys removed.
 
     Gold excludes a key whose current Silver row has ``deleted_at`` set, plus
-    every row that points at that key. With no ``deleted_at`` column this is
-    the full Silver table.
+    every row that points at that key (patients/doctors -> appointments ->
+    treatments; the cascade stops before billing). With no ``deleted_at`` column
+    this is the full Silver table. For billing, a live bill whose patient is
+    soft-deleted is kept and its expected ``patient_id`` is the unknown member
+    (``-1``), which is exactly what Gold publishes.
     """
     if deleted is None:
         deleted = lh.deleted_key_sets(spark)
     df = spark.table(lh.qualified(lh.SILVER, table_name))
-    return lh.exclude_deleted_keys(df, lh.PRIMARY_KEYS[table_name], deleted.get(table_name))
+    live = lh.exclude_deleted_keys(df, lh.PRIMARY_KEYS[table_name], deleted.get(table_name))
+    if table_name == "billing":
+        live = lh.attribute_to_unknown_patient(live, deleted.get("patients"))
+    return live
 
 
 def _sum_of(df, amount_col):
@@ -169,6 +178,47 @@ def silver_to_gold_financial_check(spark, silver_table, silver_col, gold_table, 
     diff = abs(silver_total - gold_total)
     check(
         f"Financial sum [Silver.{silver_table}.{silver_col} -> Gold.{gold_table}.{gold_col}]",
+        diff <= 0.01,
+        f"silver={silver_total:.2f}  vs  gold={gold_total:.2f}, diff={diff:.2f}",
+    )
+
+
+def live_treatment_billing_sum(spark, deleted=None):
+    """Billed money of live bills whose treatment is still live (treatment grain)."""
+    if deleted is None:
+        deleted = lh.deleted_key_sets(spark)
+    live_treatments = live_silver(spark, "treatments", deleted).select(
+        F.col("treatment_id").cast("string").alias("__live_treatment")
+    )
+    bills = lh.exclude_deleted_keys(
+        spark.table(lh.qualified(lh.SILVER, "billing")),
+        lh.PRIMARY_KEYS["billing"],
+        deleted.get("billing"),
+    )
+    billable = bills.join(
+        live_treatments,
+        F.col("treatment_id").cast("string") == F.col("__live_treatment"),
+        "left_semi",
+    )
+    return _sum_of(billable, "amount")
+
+
+def treatment_financials_billing_check(spark, deleted=None):
+    """Treatment-grain billed total: live treatments only.
+
+    Billing rows of a deleted patient survive in the bill-grain facts, but their
+    treatment is removed from ``fact_treatment_financials``. This check sums the
+    billing of live treatments only, so the two facts can differ by exactly the
+    bills kept for removed treatments.
+    """
+    silver_total = live_treatment_billing_sum(spark, deleted)
+    gold_total = _sum_of(
+        spark.table(lh.qualified(lh.GOLD, "fact_treatment_financials")),
+        "total_billed_amount",
+    )
+    diff = abs(silver_total - gold_total)
+    check(
+        "Financial sum [Silver.live-treatment billing -> Gold.fact_treatment_financials.total_billed_amount]",
         diff <= 0.01,
         f"silver={silver_total:.2f}  vs  gold={gold_total:.2f}, diff={diff:.2f}",
     )
@@ -348,9 +398,10 @@ def gold_tables_present_check(spark):
 # Soft deletes: a deleted source key must not survive in Gold or in Neon
 # ---------------------------------------------------------------------------
 # Gold and Neon serving tables that hold a soft-deleted source key as their own
-# business key. The key frame comes from lh.deleted_key_sets, which already
-# includes the referential cascade (patients/doctors -> appointments ->
-# treatments -> billing), so a cascaded key is checked as well.
+# business key. The key frame comes from lh.deleted_key_sets, which includes
+# the referential cascade (patients/doctors -> appointments -> treatments) but
+# stops before billing: billing rows of a deleted patient survive under the
+# unknown member and must NOT be flagged as deleted keys.
 DELETED_KEY_TARGETS = {
     "patients": (("dim_patients", "patient_id"),),
     "doctors": (("dim_doctors", "doctor_id"),),
@@ -367,21 +418,37 @@ DELETED_KEY_TARGETS = {
 }
 
 
-def _deleted_key_violations(deleted, read_present):
+def _deleted_key_violations(deleted, read_present, targets=DELETED_KEY_TARGETS):
     """{table.column: keys} for deleted keys that ``read_present`` still finds."""
     violations = {}
-    for source_table, targets in DELETED_KEY_TARGETS.items():
+    for source_table, table_targets in targets.items():
         keys_frame = deleted.get(source_table) if deleted else None
         if keys_frame is None:
             continue
         keys = [str(row["_key"]) for row in keys_frame.select("_key").distinct().collect()]
         if not keys:
             continue
-        for table, pk_col in targets:
+        for table, pk_col in table_targets:
             present = sorted(str(key) for key in read_present(table, pk_col, keys))
             if present:
                 violations[f"{table}.{pk_col}"] = present[:MAX_MISMATCH_KEYS]
     return violations
+
+
+def _gold_present_keys(spark, table, pk_col, keys):
+    """Keys from ``keys`` still present in a Gold table."""
+    gold = _table_or_none(spark, lh.GOLD, table)
+    if gold is None:
+        return []
+    return [
+        row[0]
+        for row in (
+            gold.select(F.col(pk_col).cast("string").alias("_key"))
+            .where(F.col("_key").isin(keys))
+            .distinct()
+            .collect()
+        )
+    ]
 
 
 def deleted_keys_in_gold_check(spark, deleted=None):
@@ -389,21 +456,9 @@ def deleted_keys_in_gold_check(spark, deleted=None):
     if deleted is None:
         deleted = lh.deleted_key_sets(spark)
 
-    def read_present(table, pk_col, keys):
-        gold = _table_or_none(spark, lh.GOLD, table)
-        if gold is None:
-            return []
-        return [
-            row[0]
-            for row in (
-                gold.select(F.col(pk_col).cast("string").alias("_key"))
-                .where(F.col("_key").isin(keys))
-                .distinct()
-                .collect()
-            )
-        ]
-
-    violations = _deleted_key_violations(deleted, read_present)
+    violations = _deleted_key_violations(
+        deleted, lambda table, pk_col, keys: _gold_present_keys(spark, table, pk_col, keys)
+    )
     check(
         "Deleted keys absent from Gold",
         not violations,
@@ -412,8 +467,8 @@ def deleted_keys_in_gold_check(spark, deleted=None):
     return violations
 
 
-def _neon_present_keys(table, pk_col, keys):
-    """Keys from ``keys`` still present in the Neon public.<table> serving table."""
+def _neon_connection():
+    """Open a read connection to the Neon serving database."""
     if psycopg2 is None:
         raise RuntimeError(
             "psycopg2 is required to check the Neon serving tables for deleted keys"
@@ -428,7 +483,7 @@ def _neon_present_keys(table, pk_col, keys):
             "Cannot check the Neon serving tables: missing environment variables "
             f"{', '.join(missing)}"
         )
-    conn = psycopg2.connect(
+    return psycopg2.connect(
         host=os.getenv("NEON_HOST"),
         port=os.getenv("NEON_PORT") or 5432,
         dbname=os.getenv("NEON_DB"),
@@ -437,6 +492,11 @@ def _neon_present_keys(table, pk_col, keys):
         sslmode="require",
         connect_timeout=30,
     )
+
+
+def _neon_present_keys(table, pk_col, keys):
+    """Keys from ``keys`` still present in the Neon public.<table> serving table."""
+    conn = _neon_connection()
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT to_regclass(%s)", (f'public."{table}"',))
@@ -459,6 +519,148 @@ def deleted_keys_in_serving_check(deleted, list_present_keys=_neon_present_keys)
         "Deleted keys absent from Neon serving tables",
         not violations,
         f"still_present={violations or 'none'}",
+    )
+    return violations
+
+
+# ---------------------------------------------------------------------------
+# Deleted patient: cascade stops at treatments, billing survives as -1
+# ---------------------------------------------------------------------------
+BILLING_FACTS = ("fact_billing", "fact_billing_treatments")
+PATIENT_CASCADE_TARGETS = {
+    "appointments": DELETED_KEY_TARGETS["appointments"],
+    "treatments": DELETED_KEY_TARGETS["treatments"],
+}
+
+
+def deleted_patient_bill_keys(spark, deleted):
+    """Bill ids in live Silver whose patient is soft-deleted (None: n/a)."""
+    deleted_patients = (deleted or {}).get("patients")
+    if deleted_patients is None:
+        return None
+    bills = _table_or_none(spark, lh.SILVER, "billing")
+    if bills is None or "bill_id" not in bills.columns or "patient_id" not in bills.columns:
+        return None
+    live_bills = lh.exclude_deleted_keys(bills, "bill_id", deleted.get("billing"))
+    return (
+        live_bills.join(
+            deleted_patients.select(F.col("_key").cast("string").alias("__deleted_patient")),
+            F.col("patient_id").cast("string") == F.col("__deleted_patient"),
+            "left_semi",
+        )
+        .select(F.col("bill_id").cast("string").alias("_key"))
+        .distinct()
+    )
+
+
+def _neon_billing_rows(table, keys):
+    """(bill_id, patient_id) pairs for ``keys`` in a Neon public.<table>."""
+    conn = _neon_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass(%s)", (f'public."{table}"',))
+            if cur.fetchone()[0] is None:
+                return []
+            cur.execute(
+                f'SELECT DISTINCT "bill_id"::text, "patient_id"::text FROM public."{table}" '
+                f'WHERE "bill_id"::text = ANY(%s)',
+                (list(keys),),
+            )
+            return [tuple(row) for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def _billing_attribution_violations(table, label, rows_by_bill, bill_keys):
+    """Missing bills, or bills not attributed to the unknown member."""
+    violations = {}
+    missing = [key for key in bill_keys if key not in rows_by_bill]
+    wrong = [
+        key
+        for key in bill_keys
+        if key in rows_by_bill and rows_by_bill[key] != lh.UNKNOWN_PATIENT_ID
+    ]
+    if missing:
+        violations[f"{label}.{table}.missing_bills"] = missing[:MAX_MISMATCH_KEYS]
+    if wrong:
+        violations[f"{label}.{table}.patient_not_unknown_member"] = wrong[:MAX_MISMATCH_KEYS]
+    return violations
+
+
+def deleted_patient_cascade_check(
+    spark,
+    deleted=None,
+    list_present_keys=_neon_present_keys,
+    list_billing_rows=_neon_billing_rows,
+):
+    """Deleted patient: appointments/treatments gone, bills kept under '-1'.
+
+    Checks Gold and the Neon serving tables:
+      * none of the deleted patient's appointments or treatments remain;
+      * every live bill of the deleted patient is still present in
+        ``fact_billing`` and ``fact_billing_treatments`` with
+        ``patient_id = '-1'`` (the unknown-member sentinel).
+    """
+    if deleted is None:
+        deleted = lh.deleted_key_sets(spark)
+    violations = {}
+
+    gold_left = _deleted_key_violations(
+        deleted,
+        lambda table, pk_col, keys: _gold_present_keys(spark, table, pk_col, keys),
+        targets=PATIENT_CASCADE_TARGETS,
+    )
+    for key, value in gold_left.items():
+        violations[f"gold.{key}"] = value
+    neon_left = _deleted_key_violations(
+        deleted, list_present_keys, targets=PATIENT_CASCADE_TARGETS
+    )
+    for key, value in neon_left.items():
+        violations[f"neon.{key}"] = value
+
+    bill_keys_frame = deleted_patient_bill_keys(spark, deleted)
+    bill_keys = (
+        []
+        if bill_keys_frame is None
+        else sorted(str(row["_key"]) for row in bill_keys_frame.select("_key").distinct().collect())
+    )
+    if bill_keys:
+        for table in BILLING_FACTS:
+            gold = _table_or_none(spark, lh.GOLD, table)
+            rows_by_bill = {}
+            if gold is not None:
+                for row in (
+                    gold.select(
+                        F.col("bill_id").cast("string").alias("bill_id"),
+                        F.col("patient_id").cast("string").alias("patient_id"),
+                    )
+                    .where(F.col("bill_id").cast("string").isin(bill_keys))
+                    .collect()
+                ):
+                    rows_by_bill[str(row["bill_id"])] = (
+                        None if row["patient_id"] is None else str(row["patient_id"])
+                    )
+            violations.update(
+                _billing_attribution_violations(table, "gold", rows_by_bill, bill_keys)
+            )
+        for table in BILLING_FACTS:
+            rows_by_bill = {
+                str(bill_id): (None if patient_id is None else str(patient_id))
+                for bill_id, patient_id in list_billing_rows(table, bill_keys)
+            }
+            violations.update(
+                _billing_attribution_violations(table, "neon", rows_by_bill, bill_keys)
+            )
+
+    deleted_patients = deleted.get("patients")
+    patient_count = 0 if deleted_patients is None else deleted_patients.distinct().count()
+    check(
+        "Deleted patient cascade [appointments/treatments removed, billing kept as -1]",
+        not violations,
+        (
+            f"deleted_patients={patient_count} bills_kept={len(bill_keys)} "
+            f"violations={violations or 'none'}"
+        ),
     )
     return violations
 
@@ -530,9 +732,9 @@ def run_end_to_end_reconciliation():
     # (one row per treatment, no double counting).
     print("\n--- Stage 2: Corrected grain (treatment-level financials) ---")
     silver_to_gold_row_count_check(spark, "treatments", "fact_treatment_financials")
-    silver_to_gold_financial_check(
-        spark, "billing", "amount", "fact_treatment_financials", "total_billed_amount"
-    )
+    # Bills of a deleted treatment survive at bill grain but leave the
+    # treatment-grain fact, so only live treatments' billing is compared here.
+    treatment_financials_billing_check(spark)
     silver_to_gold_financial_check(
         spark, "treatments", "cost", "fact_treatment_financials", "treatment_cost"
     )
@@ -541,6 +743,7 @@ def run_end_to_end_reconciliation():
     deleted = lh.deleted_key_sets(spark)
     deleted_keys_in_gold_check(spark, deleted)
     deleted_keys_in_serving_check(deleted)
+    deleted_patient_cascade_check(spark, deleted)
 
     print("\n--- Storage guardrail (Neon Free plan ceiling) ---")
     storage_budget_check()

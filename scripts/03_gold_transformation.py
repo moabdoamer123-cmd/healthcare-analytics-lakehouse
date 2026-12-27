@@ -20,7 +20,10 @@ Design rules:
   * monetary measures live only in facts, never in dimensions;
   * table grain/type documented in GOLD_TABLE_SPECS;
   * soft-deleted keys (and rows that point at them) are excluded from every
-    Gold table and removed from Neon by the same scoped-delta publish.
+    Gold table and removed from Neon by the same scoped-delta publish; the
+    cascade stops at treatments. Billing rows survive a patient/doctor/
+    appointment/treatment delete and are attributed to the unknown member
+    (`patient_id = '-1'`), so historical revenue never changes.
 """
 
 import lakehouse_io as lh
@@ -443,10 +446,18 @@ def build_fact_treatments(df_treatments, appointments):
     )
 
 
-def build_fact_billing(df_billing, df_treatments, appointments):
+def build_fact_billing(df_billing, df_treatments, appointments, deleted_patients=None):
+    """Bill-grain fact.
+
+    Billing survives a deleted patient: the row stays, its ``patient_id``
+    becomes the unknown member (``-1``), and amount, dates and every other
+    column stay exactly as they were. ``df_treatments`` holds all Silver
+    treatments, so ``doctor_id`` is kept even when the treatment left Gold.
+    """
     lookup = appointment_dimension_lookup(appointments)
+    bills = lh.attribute_to_unknown_patient(df_billing, deleted_patients)
     return (
-        df_billing.alias("bil")
+        bills.alias("bil")
         .join(
             df_treatments.select(
                 F.col("treatment_id").alias("_trt_id"),
@@ -475,10 +486,13 @@ def build_fact_billing(df_billing, df_treatments, appointments):
     )
 
 
-def build_fact_billing_treatments(df_billing, df_treatments, appointments):
+def build_fact_billing_treatments(df_billing, df_treatments, appointments, deleted_patients=None):
+    """Bill-grain fact with treatment keys; billing survives a patient delete
+    under the unknown member (``patient_id = '-1'``), same as fact_billing."""
     lookup = appointment_dimension_lookup(appointments)
+    bills = lh.attribute_to_unknown_patient(df_billing, deleted_patients)
     return (
-        df_billing.alias("bil")
+        bills.alias("bil")
         .join(
             df_treatments.alias("trt"),
             F.col("bil.treatment_id") == F.col("trt.treatment_id"),
@@ -551,18 +565,24 @@ def build_fact_treatment_financials(df_treatments, df_billing, appointments):
     )
 
 
-def build_fact_frames(spark, df_treatments, df_billing):
+def build_fact_frames(spark, df_treatments, df_billing, deleted_patients=None):
     """Build the four facts that need appointment patient/doctor references.
 
     The lookup reads the FULL Silver appointments table, while the caller keeps
-    each fact's MERGE scope on the changed keys only.
+    each fact's MERGE scope on the changed keys only. Billing facts also read
+    the FULL Silver treatments table: a bill whose patient or treatment was
+    deleted survives and keeps its appointment_id/doctor_id. ``deleted_patients``
+    is the soft-deleted patient key frame; their bills get patient_id '-1'.
     """
     appointments = spark.table(lh.qualified(lh.SILVER, "appointments"))
+    all_treatments = spark.table(lh.qualified(lh.SILVER, "treatments"))
     return {
         "fact_treatments": build_fact_treatments(df_treatments, appointments),
-        "fact_billing": build_fact_billing(df_billing, df_treatments, appointments),
+        "fact_billing": build_fact_billing(
+            df_billing, all_treatments, appointments, deleted_patients
+        ),
         "fact_billing_treatments": build_fact_billing_treatments(
-            df_billing, df_treatments, appointments
+            df_billing, all_treatments, appointments, deleted_patients
         ),
         "fact_treatment_financials": build_fact_treatment_financials(
             df_treatments, df_billing, appointments
@@ -584,9 +604,11 @@ def main():
     print("Reading Silver layer Iceberg tables...")
     run_id = os.getenv("AIRFLOW_CTX_DAG_RUN_ID")
     chg = {t: lh.changed_keys(spark, t, run_id) for t in lh.SOURCE_TABLES}
-    # Soft-deleted keys (plus rows pointing at them) are excluded from every
-    # Gold frame and removed from Gold and Neon through the delete scope.
+    # Soft-deleted keys (plus rows pointing at them; the cascade stops at
+    # treatments) are excluded from Gold and removed through the delete scope.
+    # Billing rows are never cascaded: a deleted patient's bills survive.
     deleted = lh.deleted_key_sets(spark)
+    deleted_patients = deleted.get("patients")
 
     def scoped(df, pk, keys):
         if keys is None:
@@ -617,6 +639,21 @@ def main():
             .select(F.col("treatment_id").cast("string").alias("_key")).distinct()
         )
         trt_keys = trt_keys.union(deleted_bill_treatments).distinct()
+    # A deleted patient's bills survive under the unknown member (-1), so their
+    # treatments must be in the scoped billing delta too; otherwise an
+    # incremental run would leave the old patient_id in Gold and Neon.
+    if trt_keys is not None and _has_rows(deleted_patients):
+        billed_by_deleted_patients = (
+            billing_silver
+            .join(
+                deleted_patients.select(F.col("_key").cast("string").alias("_key")),
+                F.col("patient_id").cast("string") == F.col("_key"),
+                "left_semi",
+            )
+            .select(F.col("treatment_id").cast("string").alias("_key"))
+            .distinct()
+        )
+        trt_keys = trt_keys.union(billed_by_deleted_patients).distinct()
     df_treatments = scoped(live_silver(spark, "treatments", deleted), "treatment_id", trt_keys)
     # ALL bills of an affected treatment are needed: the allocation divisor is the bill count.
     df_billing = scoped(billing_silver, "treatment_id", trt_keys)
@@ -728,7 +765,7 @@ def main():
     # 6-9. Facts that derive patient_id/doctor_id from appointments. The
     # appointment lookup inside build_fact_frames reads the FULL Silver table;
     # the MERGE scope below stays on the keys this run changed.
-    fact_frames = build_fact_frames(spark, df_treatments, df_billing)
+    fact_frames = build_fact_frames(spark, df_treatments, df_billing, deleted_patients)
     fact_treatments = fact_frames["fact_treatments"]
     fact_billing = fact_frames["fact_billing"]
     fact_billing_treatments = fact_frames["fact_billing_treatments"]

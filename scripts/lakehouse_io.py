@@ -129,6 +129,11 @@ WATERMARKS_TABLE = "_watermarks"
 # deleted keys (`deleted_key_sets` below).
 DELETED_COLUMN = "deleted_at"
 
+# Unknown-member sentinel: a billing row whose patient was deleted (soft delete
+# or erasure) keeps its money under this patient key. It is never a row in
+# dim_patients.
+UNKNOWN_PATIENT_ID = "-1"
+
 
 def _sql_timestamp(value):
     """Render a datetime/ISO string as a timezone-free UTC SQL timestamp."""
@@ -641,6 +646,39 @@ def exclude_deleted_keys(df, pk_col, deleted_keys):
     )
 
 
+def attribute_to_unknown_patient(df, deleted_patient_keys):
+    """Point billing rows of soft-deleted patients at the unknown member.
+
+    Billing survives a patient delete, so its ``patient_id`` is replaced with
+    ``UNKNOWN_PATIENT_ID`` (``-1``) where the patient is soft-deleted. Every
+    other column (amount, dates, keys, statuses) is left exactly as it was.
+    """
+    if deleted_patient_keys is None or "patient_id" not in df.columns:
+        return df
+    flagged = (
+        deleted_patient_keys.select(
+            F.col("_key").cast("string").alias("__deleted_patient")
+        )
+        .distinct()
+        .withColumn("__patient_deleted", F.lit(True))
+    )
+    return (
+        df.join(
+            flagged,
+            F.col("patient_id").cast("string") == F.col("__deleted_patient"),
+            "left",
+        )
+        .withColumn(
+            "patient_id",
+            F.when(
+                F.col("__patient_deleted").isNotNull(),
+                F.lit(UNKNOWN_PATIENT_ID),
+            ).otherwise(F.col("patient_id")),
+        )
+        .drop("__deleted_patient", "__patient_deleted")
+    )
+
+
 def _referencing_keys(rows, pk_col, fk_col, parent_keys):
     """Keys of ``rows`` whose ``fk_col`` points at one of ``parent_keys``."""
     if rows is None or parent_keys is None or fk_col not in rows.columns:
@@ -667,10 +705,15 @@ def deleted_key_sets(spark, namespace=SILVER):
     """Soft-deleted business keys per source table, with referential cascade.
 
     A Silver row with ``deleted_at`` set is deleted. Its key also propagates to
-    the rows that point at it, so Gold drops the same rows a propagated delete
-    would remove:
+    the rows that point at it:
 
-        patients / doctors -> appointments -> treatments -> billing
+        patients / doctors -> appointments -> treatments
+
+    The cascade stops at treatments. Billing is a financial record and keeps
+    its rows when a patient, doctor, appointment or treatment is deleted; only
+    a bill whose own row is marked deleted is removed (``billing`` holds own
+    deleted bills only). A surviving bill of a deleted patient is attributed to
+    the unknown member by ``attribute_to_unknown_patient``.
 
     Returns ``{table: DataFrame(_key string)}``; a frame is empty when the Silver
     table has no ``deleted_at`` column or no deleted rows. ``_key`` is that
@@ -702,11 +745,10 @@ def deleted_key_sets(spark, namespace=SILVER):
         own["treatments"],
         _referencing_keys(rows["treatments"], PRIMARY_KEYS["treatments"], "appointment_id", deleted["appointments"]),
     )
-    deleted["billing"] = _combine_keys(
-        own["billing"],
-        _referencing_keys(rows["billing"], PRIMARY_KEYS["billing"], "patient_id", deleted["patients"]),
-        _referencing_keys(rows["billing"], PRIMARY_KEYS["billing"], "treatment_id", deleted["treatments"]),
-    )
+    # Billing is NOT part of the cascade: a deleted patient, doctor,
+    # appointment or treatment never removes a bill. Only a bill marked deleted
+    # at the source itself leaves Gold and Neon.
+    deleted["billing"] = own["billing"]
 
     empty = None
     result = {}

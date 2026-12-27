@@ -3,8 +3,8 @@
 This script is for the PII case only: removing a person entirely from every layer,
 including the raw rows that Bronze and Silver keep. Normal record deletes do NOT need
 this script: a DELETE on a raw table is a soft delete (migration
-002_raw_soft_delete.sql), and the next DAG run removes that key from Gold and the Neon
-serving tables.
+002_raw_soft_delete.sql), and the next DAG run removes that key (and its appointments and
+treatments) from Gold and the Neon serving tables; billing rows survive under '-1'.
 
 Runbook: docs/ERASURE.md. Facts keep the money and lose the identity (patient_id -> '-1');
 the dimension row is removed; the affected Gold keys are published to the Neon serving
@@ -18,7 +18,7 @@ from pathlib import Path
 import lakehouse_io as lh
 from pyspark.sql import functions as F
 
-UNKNOWN_PATIENT = "-1"
+UNKNOWN_PATIENT = lh.UNKNOWN_PATIENT_ID
 
 FACT_TABLES = (
     "fact_appointments",
