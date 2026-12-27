@@ -307,6 +307,158 @@ class TestBronzeWindowDedup:
         spark.catalog.dropTempView(view)
 
 
+def test_append_evolves_an_existing_bronze_schema(spark, lakehouse_io, monkeypatch):
+    target = "lakehouse.bronze.patients"
+    incoming_schema = "patient_id STRING, deleted_at TIMESTAMP"
+
+    class InMemoryCatalog:
+        def __init__(self):
+            self.tables = {
+                target: spark.createDataFrame([("existing",)], "patient_id STRING")
+            }
+            self.alters = []
+
+        def table(self, name):
+            return self.tables[name]
+
+        def sql(self, statement):
+            self.alters.append(statement)
+            column = statement.split(" ADD COLUMN `", 1)[1].split("`", 1)[0]
+            data_type = next(
+                field.dataType
+                for field in incoming.schema.fields
+                if field.name == column
+            )
+            self.tables[target] = self.tables[target].withColumn(
+                column, F.lit(None).cast(data_type)
+            )
+
+    catalog = InMemoryCatalog()
+
+    class InMemoryWriter:
+        def __init__(self, frame, name):
+            self.frame = frame
+            self.name = name
+
+        def using(self, provider):
+            return self
+
+        def option(self, name, value):
+            return self
+
+        def append(self):
+            existing = catalog.table(self.name)
+            missing = set(self.frame.columns) - set(existing.columns)
+            if missing:
+                raise ValueError(f"INSERT_COLUMN_ARITY_MISMATCH: {sorted(missing)}")
+            catalog.tables[self.name] = existing.unionByName(self.frame)
+
+    monkeypatch.setattr(lakehouse_io, "qualified", lambda namespace, name: target)
+    monkeypatch.setattr(lakehouse_io, "table_exists", lambda *args: True)
+    monkeypatch.setattr(
+        type(spark.createDataFrame([], "patient_id STRING")),
+        "writeTo",
+        lambda frame, name: InMemoryWriter(frame, name),
+    )
+
+    incoming = spark.createDataFrame(
+        [("TEST_DELETE_E2E_20261227", datetime(2026, 12, 27, 15, 25))],
+        incoming_schema,
+    )
+
+    lakehouse_io.append_table(catalog, incoming, lakehouse_io.BRONZE, "patients")
+    bronze = catalog.table(target)
+    assert "deleted_at" in bronze.columns
+    assert bronze.count() == 2
+    assert bronze.where("patient_id = 'TEST_DELETE_E2E_20261227'").first()["deleted_at"] == datetime(
+        2026, 12, 27, 15, 25
+    )
+
+    second_batch = spark.createDataFrame(
+        [("TEST_DELETE_E2E_20261228", None)], incoming_schema
+    )
+    lakehouse_io.append_table(catalog, second_batch, lakehouse_io.BRONZE, "patients")
+    assert catalog.table(target).count() == 3
+    assert len(catalog.alters) == 1
+
+
+def test_upsert_evolves_silver_schema_without_replacing_existing_rows(
+    spark, lakehouse_io, monkeypatch
+):
+    target = "lakehouse.silver.patients"
+    incoming = spark.createDataFrame(
+        [("new", "new row", datetime(2026, 12, 27, 15, 25))],
+        "patient_id STRING, description STRING, deleted_at TIMESTAMP",
+    )
+    read_table = spark.table
+
+    class InMemoryCatalog:
+        def __init__(self):
+            self.tables = {
+                target: spark.createDataFrame(
+                    [("existing", "retained row")],
+                    "patient_id STRING, description STRING",
+                )
+            }
+
+        def table(self, name):
+            if name == target:
+                return self.tables[name]
+            return read_table(name)
+
+        def sql(self, statement):
+            if statement.startswith(f"ALTER TABLE {target} ADD COLUMN "):
+                column = statement.split(" ADD COLUMN `", 1)[1].split("`", 1)[0]
+                data_type = incoming.schema[column].dataType
+                self.tables[target] = self.tables[target].withColumn(
+                    column, F.lit(None).cast(data_type)
+                )
+                return
+
+            view_name = statement.split("USING ", 1)[1].split()[0]
+            batch = read_table(view_name)
+            existing = self.tables[target]
+            retained = existing.join(
+                batch.select("patient_id").distinct(),
+                on="patient_id",
+                how="left_anti",
+            )
+            self.tables[target] = retained.unionByName(batch)
+
+    catalog = InMemoryCatalog()
+
+    class InMemoryWriter:
+        def __init__(self, frame, name):
+            self.frame = frame
+            self.name = name
+
+        def using(self, provider):
+            return self
+
+        def createOrReplace(self):
+            catalog.tables[self.name] = self.frame
+
+    monkeypatch.setattr(lakehouse_io, "qualified", lambda namespace, name: target)
+    monkeypatch.setattr(lakehouse_io, "table_exists", lambda *args: True)
+    monkeypatch.setattr(
+        type(incoming),
+        "writeTo",
+        lambda frame, name: InMemoryWriter(frame, name),
+    )
+    monkeypatch.setattr(spark, "table", catalog.table)
+    monkeypatch.setattr(spark, "sql", catalog.sql)
+
+    lakehouse_io.upsert_table(spark, incoming, lakehouse_io.SILVER, "patients", "patient_id")
+
+    silver = spark.table(target)
+    assert "deleted_at" in silver.columns
+    assert silver.count() == 2
+    assert silver.where("patient_id = 'existing'").first()["description"] == "retained row"
+    assert silver.where("patient_id = 'new'").first()["deleted_at"] == datetime(
+        2026, 12, 27, 15, 25
+    )
+
+
 class TestKeyBasedSilverReconciliation:
     def _prepare(self, spark, silver, catalog, monkeypatch, bronze_rows, silver_rows, quarantine_rows):
         catalog.register(silver.lh.SILVER, "patients", spark.createDataFrame(silver_rows, "patient_id int"))

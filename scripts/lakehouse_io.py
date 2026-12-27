@@ -421,10 +421,29 @@ def latest_bronze(spark, table_name, pk_col, run_id=None):
     )
 
 
+def _add_missing_columns(spark, target, schema):
+    existing_columns = {
+        field.name.casefold() for field in spark.table(target).schema.fields
+    }
+    for field in schema.fields:
+        column_key = field.name.casefold()
+        if column_key in existing_columns:
+            continue
+        escaped_name = field.name.replace("`", "``")
+        spark.sql(
+            f"ALTER TABLE {target} ADD COLUMN `{escaped_name}` "
+            f"{field.dataType.simpleString()}"
+        )
+        existing_columns.add(column_key)
+
+
 def append_table(spark, df, namespace, name, partition_by=None, merge_schema=True):
-    """Append a batch to Bronze. Creates the table on first write."""
+    """Append a batch, adding incoming columns to an existing table when enabled."""
     target = qualified(namespace, name)
     exists = table_exists(spark, namespace, name)
+
+    if exists and merge_schema:
+        _add_missing_columns(spark, target, df.schema)
 
     writer = df.writeTo(target).using("iceberg")
     if merge_schema:
@@ -457,20 +476,16 @@ def upsert_table(spark, df, namespace, name, pk_cols, partition_by=None, delete_
 
     target = qualified(namespace, name)
     source = df.dropDuplicates(pk_cols)
-    existing = table_columns(spark, namespace, name) if table_exists(spark, namespace, name) else None
+    exists = table_exists(spark, namespace, name)
 
-    if not existing:
+    if not exists:
         writer = source.writeTo(target).using("iceberg")
         if partition_by is not None:
             writer = writer.partitionedBy(partition_by)
         writer.create()
         return "created (first load)"
 
-    if existing != list(df.columns):
-        # Schema evolved (e.g. a column added in Silver) — rebuild once, then
-        # MERGE INTO resumes on the next run.
-        source.writeTo(target).using("iceberg").createOrReplace()
-        return "schema rebuilt (full reload once)"
+    _add_missing_columns(spark, target, source.schema)
 
     if delete_scope_df is not None:
         pk = pk_cols[0]
