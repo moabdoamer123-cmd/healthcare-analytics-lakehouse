@@ -12,7 +12,20 @@ what the pipeline wrote:
 The Bronze -> Silver check is key-level, not a row count: every business key in
 the latest Bronze snapshot must be accounted for exactly once, either in Silver
 or in quarantine. Row counts are then cross-checked against that accounting.
+
+Soft deletes: Silver keeps a row with `deleted_at` set, Gold and the Neon
+serving tables exclude deleted keys (and rows that point at them). The
+Silver -> Gold checks compare Gold with the same live Silver view, and a
+deleted key that is still present in Gold or in a Neon `public.*` serving table
+fails the run.
 """
+
+import os
+
+try:
+    import psycopg2
+except ImportError:  # pragma: no cover
+    psycopg2 = None
 
 from pyspark.sql import functions as F
 from pyspark.sql.types import DecimalType
@@ -31,6 +44,19 @@ def check(label, passed, detail):
 
 def _table_or_none(spark, namespace, name):
     return spark.table(lh.qualified(namespace, name)) if lh.table_exists(spark, namespace, name) else None
+
+
+def live_silver(spark, table_name, deleted=None):
+    """Silver rows Gold is expected to hold: soft-deleted keys removed.
+
+    Gold excludes a key whose current Silver row has ``deleted_at`` set, plus
+    every row that points at that key. With no ``deleted_at`` column this is
+    the full Silver table.
+    """
+    if deleted is None:
+        deleted = lh.deleted_key_sets(spark)
+    df = spark.table(lh.qualified(lh.SILVER, table_name))
+    return lh.exclude_deleted_keys(df, lh.PRIMARY_KEYS[table_name], deleted.get(table_name))
 
 
 def _sum_of(df, amount_col):
@@ -127,17 +153,17 @@ def bronze_to_silver_financial_check(spark, table_name, amount_col):
 # ---------------------------------------------------------------------------
 def silver_to_gold_row_count_check(spark, silver_table, gold_table, silver_count=None):
     if silver_count is None:
-        silver_count = lh.row_count(spark, lh.SILVER, silver_table)
+        silver_count = live_silver(spark, silver_table).count()
     gold_count = lh.row_count(spark, lh.GOLD, gold_table)
     check(
         f"Row count [Silver.{silver_table} -> Gold.{gold_table}]",
         gold_count == silver_count,
-        f"silver={silver_count}  vs  gold={gold_count}",
+        f"silver(live)={silver_count}  vs  gold={gold_count}",
     )
 
 
 def silver_to_gold_financial_check(spark, silver_table, silver_col, gold_table, gold_col):
-    silver_total = _sum_of(spark.table(lh.qualified(lh.SILVER, silver_table)), silver_col)
+    silver_total = _sum_of(live_silver(spark, silver_table), silver_col)
     gold_total = _sum_of(spark.table(lh.qualified(lh.GOLD, gold_table)), gold_col)
     diff = abs(silver_total - gold_total)
     check(
@@ -148,9 +174,9 @@ def silver_to_gold_financial_check(spark, silver_table, silver_col, gold_table, 
 
 
 def gold_key_difference_check(spark, silver_table, gold_table, silver_key, gold_key):
-    """No Gold row may exist without its Silver source and vice versa."""
+    """No Gold row may exist without its live Silver source and vice versa."""
     silver_keys = (
-        spark.table(lh.qualified(lh.SILVER, silver_table))
+        live_silver(spark, silver_table)
         .select(F.col(silver_key).alias("_key"))
         .where(F.col("_key").isNotNull())
         .distinct()
@@ -254,7 +280,7 @@ def silver_to_gold_value_parity_check(
     value (treatment_type, status, appointment_timestamp). This compares a
     checksum per business key and names the first mismatching keys.
     """
-    silver = spark.table(lh.qualified(lh.SILVER, silver_table))
+    silver = live_silver(spark, silver_table)
     gold = spark.table(lh.qualified(lh.GOLD, gold_table))
 
     silver_ck = _value_checksum(silver, silver_key, columns, "silver")
@@ -318,6 +344,125 @@ def gold_tables_present_check(spark):
 
 
 # ---------------------------------------------------------------------------
+# Soft deletes: a deleted source key must not survive in Gold or in Neon
+# ---------------------------------------------------------------------------
+# Gold and Neon serving tables that hold a soft-deleted source key as their own
+# business key. The key frame comes from lh.deleted_key_sets, which already
+# includes the referential cascade (patients/doctors -> appointments ->
+# treatments -> billing), so a cascaded key is checked as well.
+DELETED_KEY_TARGETS = {
+    "patients": (("dim_patients", "patient_id"),),
+    "doctors": (("dim_doctors", "doctor_id"),),
+    "appointments": (("fact_appointments", "appointment_id"),),
+    "treatments": (
+        ("dim_treatments", "treatment_id"),
+        ("fact_treatments", "treatment_id"),
+        ("fact_treatment_financials", "treatment_id"),
+    ),
+    "billing": (
+        ("fact_billing", "bill_id"),
+        ("fact_billing_treatments", "bill_id"),
+    ),
+}
+
+
+def _deleted_key_violations(deleted, read_present):
+    """{table.column: keys} for deleted keys that ``read_present`` still finds."""
+    violations = {}
+    for source_table, targets in DELETED_KEY_TARGETS.items():
+        keys_frame = deleted.get(source_table) if deleted else None
+        if keys_frame is None:
+            continue
+        keys = [str(row["_key"]) for row in keys_frame.select("_key").distinct().collect()]
+        if not keys:
+            continue
+        for table, pk_col in targets:
+            present = sorted(str(key) for key in read_present(table, pk_col, keys))
+            if present:
+                violations[f"{table}.{pk_col}"] = present[:MAX_MISMATCH_KEYS]
+    return violations
+
+
+def deleted_keys_in_gold_check(spark, deleted=None):
+    """Fail when a key marked deleted in the source is still present in Gold."""
+    if deleted is None:
+        deleted = lh.deleted_key_sets(spark)
+
+    def read_present(table, pk_col, keys):
+        gold = _table_or_none(spark, lh.GOLD, table)
+        if gold is None:
+            return []
+        return [
+            row[0]
+            for row in (
+                gold.select(F.col(pk_col).cast("string").alias("_key"))
+                .where(F.col("_key").isin(keys))
+                .distinct()
+                .collect()
+            )
+        ]
+
+    violations = _deleted_key_violations(deleted, read_present)
+    check(
+        "Deleted keys absent from Gold",
+        not violations,
+        f"still_present={violations or 'none'}",
+    )
+    return violations
+
+
+def _neon_present_keys(table, pk_col, keys):
+    """Keys from ``keys`` still present in the Neon public.<table> serving table."""
+    if psycopg2 is None:
+        raise RuntimeError(
+            "psycopg2 is required to check the Neon serving tables for deleted keys"
+        )
+    missing = [
+        name
+        for name in ("NEON_HOST", "NEON_DB", "NEON_USER", "NEON_PASSWORD")
+        if not os.getenv(name)
+    ]
+    if missing:
+        raise RuntimeError(
+            "Cannot check the Neon serving tables: missing environment variables "
+            f"{', '.join(missing)}"
+        )
+    conn = psycopg2.connect(
+        host=os.getenv("NEON_HOST"),
+        port=os.getenv("NEON_PORT") or 5432,
+        dbname=os.getenv("NEON_DB"),
+        user=os.getenv("NEON_USER"),
+        password=os.getenv("NEON_PASSWORD"),
+        sslmode="require",
+        connect_timeout=30,
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass(%s)", (f'public."{table}"',))
+            if cur.fetchone()[0] is None:
+                return []
+            cur.execute(
+                f'SELECT DISTINCT "{pk_col}"::text FROM public."{table}" '
+                f'WHERE "{pk_col}"::text = ANY(%s)',
+                (list(keys),),
+            )
+            return [row[0] for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def deleted_keys_in_serving_check(deleted, list_present_keys=_neon_present_keys):
+    """Fail when a key marked deleted in the source is still in a Neon serving table."""
+    violations = _deleted_key_violations(deleted or {}, list_present_keys)
+    check(
+        "Deleted keys absent from Neon serving tables",
+        not violations,
+        f"still_present={violations or 'none'}",
+    )
+    return violations
+
+
+# ---------------------------------------------------------------------------
 # Execution
 # ---------------------------------------------------------------------------
 def run_end_to_end_reconciliation():
@@ -328,18 +473,19 @@ def run_end_to_end_reconciliation():
           f"{lh.CATALOG} ({', '.join(lh.NAMESPACES)})\n")
 
     print("--- Stage 1: Bronze -> Silver (key accounting) ---")
-    silver_counts = {t: bronze_to_silver_check(spark, t) for t in lh.SOURCE_TABLES}
+    for t in lh.SOURCE_TABLES:
+        bronze_to_silver_check(spark, t)
 
     print("\n--- Stage 1: Bronze -> Silver (money conservation) ---")
     bronze_to_silver_financial_check(spark, "treatments", "cost")
     bronze_to_silver_financial_check(spark, "billing", "amount")
 
-    print("\n--- Stage 2: Silver -> Gold (row counts) ---")
-    silver_to_gold_row_count_check(spark, "patients", "dim_patients", silver_counts["patients"])
-    silver_to_gold_row_count_check(spark, "doctors", "dim_doctors", silver_counts["doctors"])
-    silver_to_gold_row_count_check(spark, "treatments", "dim_treatments", silver_counts["treatments"])
-    silver_to_gold_row_count_check(spark, "appointments", "fact_appointments", silver_counts["appointments"])
-    silver_to_gold_row_count_check(spark, "billing", "fact_billing_treatments", silver_counts["billing"])
+    print("\n--- Stage 2: Silver -> Gold (row counts, live Silver rows) ---")
+    silver_to_gold_row_count_check(spark, "patients", "dim_patients")
+    silver_to_gold_row_count_check(spark, "doctors", "dim_doctors")
+    silver_to_gold_row_count_check(spark, "treatments", "dim_treatments")
+    silver_to_gold_row_count_check(spark, "appointments", "fact_appointments")
+    silver_to_gold_row_count_check(spark, "billing", "fact_billing_treatments")
 
     print("\n--- Stage 2: Silver -> Gold (key parity) ---")
     gold_key_difference_check(spark, "patients", "dim_patients", "patient_id", "patient_id")
@@ -363,15 +509,18 @@ def run_end_to_end_reconciliation():
     # The corrected-grain financial fact must agree with both Silver sources
     # (one row per treatment, no double counting).
     print("\n--- Stage 2: Corrected grain (treatment-level financials) ---")
-    silver_to_gold_row_count_check(
-        spark, "treatments", "fact_treatment_financials", silver_counts["treatments"]
-    )
+    silver_to_gold_row_count_check(spark, "treatments", "fact_treatment_financials")
     silver_to_gold_financial_check(
         spark, "billing", "amount", "fact_treatment_financials", "total_billed_amount"
     )
     silver_to_gold_financial_check(
         spark, "treatments", "cost", "fact_treatment_financials", "treatment_cost"
     )
+
+    print("\n--- Soft deletes: deleted keys absent from Gold and Neon ---")
+    deleted = lh.deleted_key_sets(spark)
+    deleted_keys_in_gold_check(spark, deleted)
+    deleted_keys_in_serving_check(deleted)
 
     print("\n--- Stage 2: Gold structure and formulas ---")
     gold_tables_present_check(spark)

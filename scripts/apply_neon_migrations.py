@@ -2,9 +2,11 @@
 Apply the SQL migrations in scripts/migrations/ to the Neon source database.
 
 Incremental Bronze extraction needs `raw.<table>.updated_at` plus a
-trigger that maintains it. That is schema work on the *source*, not on the
-lakehouse, so it lives in versioned SQL files instead of being issued from the
-Spark job.
+trigger that maintains it (migration 001). Soft deletes need
+`raw.<table>.deleted_at` plus a BEFORE DELETE trigger that fills it, bumps
+`updated_at` and cancels the delete (migration 002). That is schema work on the
+*source*, not on the lakehouse, so it lives in versioned SQL files instead of
+being issued from the Spark job.
 
 Every migration is written to be idempotent, so running this script repeatedly
 is safe:
@@ -12,8 +14,9 @@ is safe:
     python scripts/apply_neon_migrations.py
     python scripts/apply_neon_migrations.py --check   # report, change nothing
 
-Exit code is non-zero when a migration fails, so it can be wired into a
-deployment step without silently skipping schema drift.
+Exit code is non-zero when a migration fails or a required column is still
+missing, so it can be wired into a deployment step without silently skipping
+schema drift.
 """
 
 import argparse
@@ -31,7 +34,8 @@ NEON_DB = os.getenv("NEON_DB")
 NEON_USER = os.getenv("NEON_USER")
 NEON_PASSWORD = os.getenv("NEON_PASSWORD")
 
-REQUIRED_COLUMN = ("updated_at", "timestamptz")
+REQUIRED_COLUMNS = ("updated_at", "deleted_at")
+REQUIRED_TABLES = {"patients", "doctors", "appointments", "treatments", "billing"}
 
 
 def connect():
@@ -64,8 +68,8 @@ def migration_files():
     return sorted(MIGRATIONS_DIR.glob("*.sql"))
 
 
-def describe_watermark_columns(conn, schema="raw"):
-    """Return {table: data_type} for the watermark column in each raw table."""
+def describe_column(conn, column, schema="raw"):
+    """Return {table: data_type} for one required column in each raw table."""
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -74,7 +78,7 @@ def describe_watermark_columns(conn, schema="raw"):
             WHERE table_schema = %s AND column_name = %s
             ORDER BY table_name
             """,
-            (schema, REQUIRED_COLUMN[0]),
+            (schema, column),
         )
         return dict(cur.fetchall())
 
@@ -97,20 +101,23 @@ def run(check_only=False):
             conn.commit()
             print(f"          ✅ applied {path.name}")
 
-        columns = describe_watermark_columns(conn)
+        columns = {column: describe_column(conn, column) for column in REQUIRED_COLUMNS}
     finally:
         conn.close()
 
-    print("\nraw.<table>.updated_at:")
-    for table, data_type in columns.items():
-        print(f"   ✅ {table}: {data_type}")
-
-    missing = {"patients", "doctors", "appointments", "treatments", "billing"} - set(columns)
-    if missing:
-        print(f"\n❌ watermark column still missing on: {', '.join(sorted(missing))}")
+    missing_any = False
+    for column in REQUIRED_COLUMNS:
+        print(f"\nraw.<table>.{column}:")
+        for table, data_type in columns[column].items():
+            print(f"   ✅ {table}: {data_type}")
+        missing = REQUIRED_TABLES - set(columns[column])
+        if missing:
+            print(f"\n❌ column {column} still missing on: {', '.join(sorted(missing))}")
+            missing_any = True
+    if missing_any:
         return 1
 
-    print("\n🎉 Neon source is ready for incremental extraction")
+    print("\n🎉 Neon source is ready for incremental extraction and soft deletes")
     return 0
 
 

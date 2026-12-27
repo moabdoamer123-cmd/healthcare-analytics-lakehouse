@@ -94,7 +94,7 @@ healthcare-analytics-lakehouse/
 │   ├── powerbi_device_login.py          # One-time delegated Power BI login (device code) → writes POWERBI_REFRESH_TOKEN
 │   ├── powerbi_verify_refresh.py        # Inspect refresh history + keep the rotated token chain healthy
 │   ├── powerbi_refresh_schedule.py      # Show / enable / disable the Power BI scheduled refresh
-│   ├── migrations/                       # raw.* watermark column + trigger
+│   ├── migrations/                       # raw.* watermark and soft-delete columns + triggers
 ├── tests/                                # pytest suite (unit + integration markers)
 ├── docs/                                 # Data dictionary, business rules, recorded Iceberg demos
 │   ├── ERASURE.md                        # Manual patient-erasure runbook (Bronze → Gold → Neon)
@@ -266,6 +266,7 @@ The source tables carry `updated_at timestamptz` (added by `scripts/migrations/0
 - each run reads the source database clock once (`SELECT clock_timestamp() AT TIME ZONE 'UTC'`); with a stored watermark the extract window is `updated_at >= watermark AND updated_at < source clock`, so the window advances even when every source row shares one `updated_at`;
 - `_source_updated_at` stays in Bronze, and incoming rows are anti-joined on `(_source_updated_at, _row_hash)` so a row already ingested in the window is not appended twice;
 - the run clock captured before the extract is recorded in `lakehouse.bronze._watermarks` (append-only history) only after the Iceberg append succeeded — and also for a quiet table with zero new rows — so a failed write never moves it forward and the window never stalls;
+- `raw.<table>.deleted_at` (added by `scripts/migrations/002_raw_soft_delete.sql` with a BEFORE DELETE trigger that fills it, bumps `updated_at` and cancels the delete) is the delete flag: a source DELETE arrives as an update in the normal window, Bronze appends the flagged row, Silver keeps `deleted_at`, and Gold and the Neon serving tables exclude deleted keys;
 - a table without `updated_at`, an inspection failure, or an empty watermark history falls back to a full extract instead of failing the run;
 - Silver processes only the keys touched by the current Bronze `_ingestion_run_id` (`latest_bronze(..., run_id=...)`), prunes stale keys only inside that batch and records the touched keys in `silver._changed_keys`;
 - Gold MERGEs only the keys recorded for the run and deletes scoped keys that left the valid set.
@@ -378,6 +379,7 @@ Inspect recent refresh runs with `python scripts/powerbi_verify_refresh.py`. Bot
 - **Bronze → Silver**: key-level accounting — every business key in the latest Bronze snapshot must be in Silver, or quarantined; row counts and money must balance against that key set
 - **Silver → Gold**: row counts, key parity, per-key value checksums of the copied business columns (so a corrupted non-monetary value fails with the mismatching keys named) and financial sums must match exactly (zero tolerance — this join is lossless by construction)
 - **Formula sanity**: `SUM(revenue_variance)` is independently recomputed as `SUM(billed_amount) - SUM(treatment_cost)` and compared against the stored value
+- **Soft-deleted keys**: a key marked `deleted_at` in Silver (and every row that points at it: patients/doctors → appointments → treatments → billing) must be absent from its Gold tables and from the Neon `public.*` serving tables; otherwise the run fails
 
 Any mismatch fails the Airflow task immediately, rather than allowing a silently incomplete dataset to reach the dashboard. The final gate before the refresh is `validate_gold_columns`, which checks that every semantic-model table and column exists in the Neon `public` serving tables.
 
@@ -405,7 +407,7 @@ GitHub Actions runs the same command on every push and pull request (`.github/wo
 - **"Capacity Utilization"** is reported as actual doctor workload (appointments, completions, cancellations, no-shows) rather than a percentage against a fixed capacity, since the source data has no explicit daily-capacity target per doctor.
 - **Power BI connectivity**: Power BI Desktop has no native connector for MinIO or generic S3-compatible storage. The Gold layer is therefore written twice — to MinIO (satisfying the lakehouse architecture requirement) and back to Neon Postgres, which is the serving layer Power BI reads through its native PostgreSQL connector. No local file export is produced, so there is no duplicate copy to keep in sync.
 
-A hard delete in the source does not propagate. There is no tombstone, no `is_deleted` column and no delete feed, so a deleted source row stays in Bronze, Silver, Gold and the Neon serving tables indefinitely. Removing a patient is a manual runbook in [docs/ERASURE.md](docs/ERASURE.md), and that runbook now publishes the change to Neon itself.
+- **Deletes are soft deletes**: a normal `DELETE` on a `raw.*` table is cancelled by the `BEFORE DELETE` trigger from `scripts/migrations/002_raw_soft_delete.sql`, which sets `deleted_at` and bumps `updated_at`. The next DAG run carries the flagged row through Bronze and Silver and removes the key (and the rows that point at it) from Gold and the Neon serving tables; `04_reconciliation_checks.py` fails if a deleted key is still present in either. An update to a deleted row keeps `deleted_at`, so the row stays deleted. A hard delete that bypasses the trigger (`TRUNCATE`, or a delete with triggers disabled) still does not propagate, and Bronze and Silver keep the deleted row. Removing a person's PII from every layer is the manual runbook in [docs/ERASURE.md](docs/ERASURE.md), and that runbook publishes the change to Neon itself.
 
 ## Privacy and PII
 
@@ -435,8 +437,9 @@ the layers as isolated.
 
 ### Erasure
 
-Deleting a row in the source does not propagate to Iceberg by itself. Patient erasure is a
-manual runbook ([docs/ERASURE.md](docs/ERASURE.md)), not a DAG task: run
+A normal `DELETE` in the source is a soft delete (see Known Limitations). Erasure removes a
+person's PII completely, including the raw rows that Bronze and Silver keep: it is a
+manual runbook ([docs/ERASURE.md](docs/ERASURE.md)), not a DAG task. Run
 `python scripts/09_erase_patient.py <patient_id>` to delete the patient from Bronze, Silver
 and `dim_patients`, point fact rows at the `-1` sentinel so money totals survive, then expire
 snapshots with `python scripts/07_iceberg_maintenance.py --older-than-days 0` so time travel

@@ -27,6 +27,14 @@ Incremental extraction by source clock:
     * Safe fallbacks: no stored watermark (first run), a source table without
       `updated_at`, or a schema-inspection failure all fall back to a full
       extract instead of failing the run.
+
+Soft delete (migration 002):
+    * `raw.<table>.deleted_at` is set by a BEFORE DELETE trigger that cancels the
+      delete and bumps `updated_at`, so a source DELETE arrives as a new source
+      version inside the normal incremental window.
+    * Bronze appends that row with `deleted_at` set; Silver keeps the flag and
+      Gold excludes deleted keys. A source without the column is extracted as
+      before (no `deleted_at` column in Bronze).
 """
 
 import os
@@ -55,13 +63,13 @@ SCHEMA_NAME = lh.SOURCE_SCHEMA
 WATERMARK_LOOKBACK = timedelta(minutes=5)
 
 
-def raw_tables_with_watermark(tables):
+def raw_tables_with_column(tables, column):
     """
-    Which raw tables actually expose the watermark column.
+    Which raw tables actually expose ``column``.
 
     Inspected once per run with psycopg2 (the same database the JDBC read uses),
-    so a source that has not been migrated yet degrades to a full extract
-    instead of breaking the pipeline.
+    so a source that has not been migrated yet degrades gracefully instead of
+    breaking the pipeline.
     """
     conn = psycopg2.connect(
         host=NEON_HOST,
@@ -80,12 +88,22 @@ def raw_tables_with_watermark(tables):
                 FROM information_schema.columns
                 WHERE table_schema = %s AND column_name = %s
                 """,
-                (SCHEMA_NAME, lh.WATERMARK_COLUMN),
+                (SCHEMA_NAME, column),
             )
             found = {row[0] for row in cur.fetchall()}
     finally:
         conn.close()
     return found & set(tables)
+
+
+def raw_tables_with_watermark(tables):
+    """Which raw tables expose the watermark column (migration 001)."""
+    return raw_tables_with_column(tables, lh.WATERMARK_COLUMN)
+
+
+def raw_tables_with_deleted_at(tables):
+    """Which raw tables expose the soft-delete column (migration 002)."""
+    return raw_tables_with_column(tables, lh.DELETED_COLUMN)
 
 
 def existing_versions(spark, table):
@@ -147,6 +165,16 @@ def main():
         print(f"   ⚠️  Could not inspect source schema ({e}); falling back to full extract")
         watermark_tables = set()
 
+    try:
+        deleted_tables = raw_tables_with_deleted_at(lh.SOURCE_TABLES)
+        print(f"   Soft-delete column '{lh.DELETED_COLUMN}' found on: "
+              f"{', '.join(sorted(deleted_tables)) or 'none — no delete flag extracted'}")
+    except Exception as e:
+        # Same rule as the watermark: an un-migrated source still ingests.
+        print(f"   ⚠️  Could not inspect source schema for {lh.DELETED_COLUMN} ({e}); "
+              "extracting without a delete flag")
+        deleted_tables = set()
+
     run_clock = source_clock()
     print(f"   Source clock (window upper bound): {run_clock}")
 
@@ -164,6 +192,7 @@ def main():
             since, until = None, None
             mode = "full (first run or no updated_at on source)"
         include_watermark = table in watermark_tables
+        include_deleted_at = table in deleted_tables
 
         print(f'📥 Extracting "{SCHEMA_NAME}".{relation} -> bronze.{table} [{mode}]...')
         try:
@@ -172,7 +201,7 @@ def main():
                 .option("url", jdbc_url)
                 .option(
                     "dbtable",
-                    f"({lh.source_query(table, since=since, until=until, include_watermark=include_watermark)}) AS t",
+                    f"({lh.source_query(table, since=since, until=until, include_watermark=include_watermark, include_deleted_at=include_deleted_at)}) AS t",
                 )
                 .option("user", NEON_USER)
                 .option("password", NEON_PASSWORD)

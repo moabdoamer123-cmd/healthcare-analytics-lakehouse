@@ -4,10 +4,18 @@ Erasure is a **runbook**, not a DAG task: it is a human-approved procedure run o
 never wired into `dags/hmd_medallion_etl_pipeline.py`. The helper script is
 `scripts/09_erase_patient.py`.
 
+Use this runbook for the PII case only: **removing a person entirely** from every layer,
+including the raw rows that Bronze and Silver keep. Normal record deletes go through the
+scheduled soft-delete path instead: `scripts/migrations/002_raw_soft_delete.sql` turns a
+`DELETE` on `raw.<table>` into a soft delete (`deleted_at` set, `updated_at` bumped), and
+the next DAG run removes that key from Gold and from the Neon serving tables. That path
+keeps the rest of the row history in Bronze and Silver, so it is not an erasure.
+
 ## Why a runbook is needed
 
-- Bronze is append-only, Silver never deletes on its own, and Iceberg snapshots keep every
-  earlier version. A delete in the source database does not reach the lakehouse by itself.
+- A soft delete removes the row from Gold and Neon but leaves its raw PII rows in Bronze
+  and Silver, and Iceberg snapshots keep every earlier version. Only this runbook removes
+  the identity from every layer and expires the snapshots.
 - The same `patient_id` identifies a patient across Bronze, Silver, quarantine,
   `silver._change_log`, Gold facts and `dim_patients`. An erasure must remove the identity
   from all of them.

@@ -1,5 +1,11 @@
 """GDPR/HIPAA erasure for one patient: Bronze -> Silver -> Gold -> Neon -> snapshots.
 
+This script is for the PII case only: removing a person entirely from every layer,
+including the raw rows that Bronze and Silver keep. Normal record deletes do NOT need
+this script: a DELETE on a raw table is a soft delete (migration
+002_raw_soft_delete.sql), and the next DAG run removes that key from Gold and the Neon
+serving tables.
+
 Runbook: docs/ERASURE.md. Facts keep the money and lose the identity (patient_id -> '-1');
 the dimension row is removed; the affected Gold keys are published to the Neon serving
 tables with the same ``publish_to_neon_atomic`` path the Gold script uses; snapshots are
