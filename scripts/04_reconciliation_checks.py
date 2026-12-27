@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover
 from pyspark.sql import functions as F
 from pyspark.sql.types import DecimalType
 
+import check_storage_budget
 import lakehouse_io as lh
 
 CHECKS_FAILED = []
@@ -462,6 +463,25 @@ def deleted_keys_in_serving_check(deleted, list_present_keys=_neon_present_keys)
     return violations
 
 
+def storage_budget_check(size_bytes=None):
+    """Storage guardrail: warn / fail when the Neon database size crosses a threshold.
+
+    Reads ``pg_database_size(current_database())`` from Neon by default; tests
+    pass ``size_bytes`` to evaluate the thresholds without a database. Thresholds
+    live in ``scripts/check_storage_budget.py`` (70 % warn, 90 % fail of the
+    Neon Free plan 1 GiB project cap).
+    """
+    if size_bytes is None:
+        size_bytes = check_storage_budget.neon_database_size_bytes()
+    level, detail = check_storage_budget.evaluate(size_bytes)
+    check(
+        "Storage guardrail [Neon database size]",
+        level != "FAIL",
+        f"{level} — {detail}",
+    )
+    return level
+
+
 # ---------------------------------------------------------------------------
 # Execution
 # ---------------------------------------------------------------------------
@@ -521,6 +541,9 @@ def run_end_to_end_reconciliation():
     deleted = lh.deleted_key_sets(spark)
     deleted_keys_in_gold_check(spark, deleted)
     deleted_keys_in_serving_check(deleted)
+
+    print("\n--- Storage guardrail (Neon Free plan ceiling) ---")
+    storage_budget_check()
 
     print("\n--- Stage 2: Gold structure and formulas ---")
     gold_tables_present_check(spark)

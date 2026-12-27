@@ -89,6 +89,7 @@ healthcare-analytics-lakehouse/
 │   ├── 09_erase_patient.py               # Manual patient erasure (Bronze, Silver, Gold, Neon)
 │   ├── apply_neon_migrations.py          # Applies scripts/migrations/*.sql to Neon
 │   ├── bootstrap_neon_raw_source.py      # Creates the raw source schema and seeds it
+│   ├── check_storage_budget.py           # Storage guardrail: warns/fails against the Neon Free tier cap
 │   ├── diagnose_neon.py                  # Ad-hoc Neon check: lists schemas and target tables
 │   ├── verify_billing_variance.py        # Forensic check of the zero-variance source data
 │   ├── powerbi_device_login.py          # One-time delegated Power BI login (device code) → writes POWERBI_REFRESH_TOKEN
@@ -97,6 +98,7 @@ healthcare-analytics-lakehouse/
 │   ├── migrations/                       # raw.* watermark and soft-delete columns + triggers
 ├── tests/                                # pytest suite (unit + integration markers)
 ├── docs/                                 # Data dictionary, business rules, recorded Iceberg demos
+│   ├── COST_AND_RETENTION.md              # Measured storage numbers, snapshot retention, free-tier limits, guardrail
 │   ├── ERASURE.md                        # Manual patient-erasure runbook (Bronze → Gold → Neon)
 │   └── architecture/                     # Conceptual, logical and physical architecture diagrams
 ├── reports/                              # Power BI Project (.pbip) — semantic model + report
@@ -193,6 +195,8 @@ python /opt/airflow/scripts/07_iceberg_maintenance.py --table gold.fact_billing
 A failed procedure fails the task: the script has no catch-all, so a `rewrite_data_files` or `expire_snapshots` error stops `iceberg_maintenance` and turns the DAG run red.
 
 Other flags: `--target-file-size-bytes` (compaction target, default 128 MiB), `--skip-rewrite`, `--skip-expire`.
+
+The measured data sizes, what the 5-snapshot / 7-day expiry actually bounds, the Neon and Power BI free-tier limits, the nightly maintenance cost and the storage guardrail (`scripts/check_storage_budget.py`) are in [docs/COST_AND_RETENTION.md](docs/COST_AND_RETENTION.md).
 
 ### Time travel
 
