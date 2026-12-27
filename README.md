@@ -190,6 +190,8 @@ python /opt/airflow/scripts/07_iceberg_maintenance.py --table gold.fact_billing
 - `rewrite_data_files` — compacts the small files that incremental appends and MERGEs leave behind (fewer, larger files → faster scans);
 - `expire_snapshots` — drops snapshots older than `--older-than-days` (default 7) while keeping the last `--retain-last` (default 5), so table metadata and orphaned data files do not grow without bound.
 
+A failed procedure fails the task: the script has no catch-all, so a `rewrite_data_files` or `expire_snapshots` error stops `iceberg_maintenance` and turns the DAG run red.
+
 Other flags: `--target-file-size-bytes` (compaction target, default 128 MiB), `--skip-rewrite`, `--skip-expire`.
 
 ### Time travel
@@ -285,6 +287,28 @@ The Airflow DAG runs eight sequential tasks (executed by Celery workers via Redi
 
 A failure at any stage blocks every task downstream — a broken pipeline never silently reports success.
 
+### Failure alerts
+
+Airflow's built-in `email_on_failure` only sends mail when `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` and `SMTP_MAIL_FROM` are set; `.env.example` ships them empty, so by default no mail leaves. The DAG also has a webhook alert that needs only one variable:
+
+- Set `ALERT_WEBHOOK_URL` in `.env` to a webhook URL that accepts a JSON POST with a `text` field — for example a Slack incoming webhook, a Mattermost incoming webhook or a Google Chat webhook. No paid service is needed.
+- When a task fails for good (after its retries), `notify_failure` posts one JSON message. It contains the DAG id, the task id, the run id, the error type and message, and the task log URL (a link into the Airflow UI).
+- When `ALERT_WEBHOOK_URL` is empty, the callback does nothing. If the webhook rejects the message or cannot be reached, the callback prints a warning and does not raise: the task error stays the reason the run is red.
+
+To test the route after you set the variable:
+
+```bash
+docker compose exec airflow-worker python - <<'PY'
+import importlib.util
+spec = importlib.util.spec_from_file_location("dag", "/opt/airflow/dags/hmd_medallion_etl_pipeline.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print(mod.notify_failure({}))
+PY
+```
+
+`True` means the webhook accepted the test message; you will receive it in the channel behind the URL. `False` means the variable is empty or the POST failed, and the printed line names the HTTP status or the connection error.
+
 The column guard fails closed: if a model table or column is absent from Gold, or the model
 TMDL files cannot be read, the run stops at `validate_gold_columns` and `power_bi_refresh`
 does not start. A partial model is never published.
@@ -308,7 +332,7 @@ Three interactive pages, built on the Gold star schema — a branded header, a d
 
 Create a `.env` file in the repo root (it is git-ignored) with your own credentials — never commit real secrets. `.env.example` is shipped with empty values; copy the template and fill in your actual values:
 
-Required variables: `NEON_HOST/PORT/DB/USER/PASSWORD`, `MINIO_ENDPOINT/ACCESS_KEY/SECRET_KEY`, `ICEBERG_CATALOG` / `ICEBERG_REST_URI` / `ICEBERG_WAREHOUSE` (defaulted in `docker-compose.yaml` to `lakehouse` / `http://iceberg-rest:8181` / `s3://hmd-lakehouse/warehouse`), `POSTGRES_USER/PASSWORD/DB` (Airflow metadata), `AIRFLOW_ADMIN_USERNAME` / `AIRFLOW_ADMIN_PASSWORD` (the UI account created by `airflow-init` — no default password is shipped, and `docker compose` refuses to start without it), `AIRFLOW_FERNET_KEY` (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`), and optionally `SMTP_*` for Airflow email alerts.
+Required variables: `NEON_HOST/PORT/DB/USER/PASSWORD`, `MINIO_ENDPOINT/ACCESS_KEY/SECRET_KEY`, `ICEBERG_CATALOG` / `ICEBERG_REST_URI` / `ICEBERG_WAREHOUSE` (defaulted in `docker-compose.yaml` to `lakehouse` / `http://iceberg-rest:8181` / `s3://hmd-lakehouse/warehouse`), `POSTGRES_USER/PASSWORD/DB` (Airflow metadata), `AIRFLOW_ADMIN_USERNAME` / `AIRFLOW_ADMIN_PASSWORD` (the UI account created by `airflow-init` — no default password is shipped, and `docker compose` refuses to start without it), `AIRFLOW_FERNET_KEY` (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`), and optionally `SMTP_*` for Airflow email alerts or `ALERT_WEBHOOK_URL` for a webhook alert on task failure (see [Failure alerts](#failure-alerts)).
 
 For the automated Power BI refresh (`power_bi_refresh` task), set `POWERBI_TENANT_ID`, `POWERBI_CLIENT_ID`, `POWERBI_DATASET_ID`, and a delegated credential — **not** a service principal, which Power BI refuses on *My workspace* (`403 API is not accessible for application`):
 
@@ -338,7 +362,14 @@ Publishing the corrected model is manual, because a semantic model cannot be dep
 
 Until step 2 is done the refresh API answers *"Unable to refresh the model because it references an unsupported data source"* — which is exactly what the `power_bi_refresh` task reports.
 
-The automated refresh runs as the **dataset owner** using delegated auth (see Getting Started). After the first successful run you can manage the Power BI *scheduled* refresh with `python scripts/powerbi_refresh_schedule.py --show` / `--enable --time HH:MM` / `--disable`, and inspect recent runs with `python scripts/powerbi_verify_refresh.py`. Both keep the rotated refresh-token chain healthy by writing the new token back to `.env`.
+The automated refresh runs as the **dataset owner** using delegated auth (see Getting Started). Keep the Power BI *scheduled* refresh **off**: `power_bi_refresh` is the only refresh path. The Power BI schedule runs on its own clock and does not know about `reconciliation_checks` or `validate_gold_columns`, so a scheduled refresh could publish bad Gold to the dashboard even when the DAG run stopped before its refresh. Turn the schedule off once and check it with:
+
+```bash
+python scripts/powerbi_refresh_schedule.py --disable
+python scripts/powerbi_refresh_schedule.py --show      # "enabled": false
+```
+
+Inspect recent refresh runs with `python scripts/powerbi_verify_refresh.py`. Both scripts keep the rotated refresh-token chain healthy by writing the new token back to `.env`.
 
 ## Reconciliation & Data Integrity
 
