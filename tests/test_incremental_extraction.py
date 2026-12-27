@@ -8,7 +8,7 @@ These tests exercise the production helpers directly:
 * ``lakehouse_io.read_watermark`` / ``record_watermark`` keep an append-only,
   newest-wins watermark history;
 * ``lakehouse_io.latest_bronze(..., run_id=...)`` restricts Silver to the keys
-  of the current Bronze batch and falls back to the full snapshot;
+  of the current Bronze batch, and returns zero rows when that batch is empty;
 * ``lakehouse_io.stale_keys`` / ``prune_to_keys`` only delete keys that were
   reprocessed and are no longer valid;
 * ``02_silver_ingestion.reconcile_counts`` accounts by key set instead of row
@@ -204,7 +204,7 @@ class TestRunScopedBronze:
         assert [r["patient_id"] for r in rows] == [1]
         assert rows[0]["first_name"] == "New"
 
-    def test_unknown_run_falls_back_to_the_full_snapshot(self, latest, spark):
+    def test_unknown_run_returns_no_rows(self, latest, spark):
         df = bronze_frame(
             spark,
             [
@@ -214,9 +214,9 @@ class TestRunScopedBronze:
             ],
         )
 
-        rows = {r["patient_id"]: r["first_name"] for r in latest(df, run_id="run-999").collect()}
+        result = latest(df, run_id="run-999")
 
-        assert rows == {1: "New", 2: "Other"}
+        assert result.count() == 0
 
     def test_full_snapshot_when_no_run_id_is_given(self, latest, spark):
         df = bronze_frame(
