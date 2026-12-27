@@ -378,7 +378,7 @@ Inspect recent refresh runs with `python scripts/powerbi_verify_refresh.py`. Bot
 
 ## Reconciliation & Data Integrity
 
-`04_reconciliation_checks.py` runs after Gold and before `iceberg_maintenance` and the BI refresh, and independently re-verifies (not just trusts) the entire pipeline:
+`04_reconciliation_checks.py` runs after Gold and before `iceberg_maintenance` and the BI refresh, and independently re-verifies (not just trusts) the pipeline. When `NEON_*` is configured, it includes the Neon serving-table checks; when it is not, those checks are skipped with one clear message while the remaining checks continue:
 
 - **Bronze → Silver**: key-level accounting — every business key in the latest Bronze snapshot must be in Silver, or quarantined; row counts and money must balance against that key set
 - **Silver → Gold**: row counts, key parity, per-key value checksums of the copied business columns (so a corrupted non-monetary value fails with the mismatching keys named) and financial sums must match exactly (zero tolerance — this join is lossless by construction)
