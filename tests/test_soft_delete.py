@@ -119,9 +119,12 @@ class TestMigration:
         assert "ADD COLUMN IF NOT EXISTS deleted_at timestamptz" in sql
         assert "CREATE OR REPLACE FUNCTION raw.set_deleted_at()" in sql
         assert "BEFORE DELETE ON raw.%I" in sql
-        assert "NEW.deleted_at := COALESCE(NEW.deleted_at, now());" in sql
-        assert "NEW.updated_at := now();" in sql
-        assert "RETURN NEW;" in sql
+        assert "COALESCE(deleted_at, now())" in sql
+        assert "updated_at = now() WHERE ctid = $1" in sql
+        assert "REPLICA IDENTITY FULL" in sql
+        # Returning NEW would let the DELETE go ahead; only NULL cancels it.
+        assert "RETURN NULL;" in sql
+        assert "RETURN NEW;" not in sql
 
 
 class TestSourceQuery:
