@@ -49,7 +49,7 @@ Neon PostgreSQL (source)
         ▼
    GOLD     lakehouse.gold.<table>        (Iceberg star schema)
         │
-        ├──▶ Neon Postgres serving layer (atomic stage-then-swap)
+        ├──▶ Neon Postgres serving layer (staged MERGE + DELETE stale; DROP+RENAME only on first run or schema change)
         ▼
    Power BI  (3-page report — PostgreSQL connector reads Gold from Neon)
 ```
@@ -86,8 +86,10 @@ healthcare-analytics-lakehouse/
 │   ├── 06_iceberg_validation.py          # Iceberg validation suite
 │   ├── 07_iceberg_maintenance.py         # rewrite_data_files + expire_snapshots
 │   ├── 08_iceberg_schema_evolution_demo.py # ALTER TABLE ADD COLUMN / type promotion demo
+│   ├── 09_erase_patient.py               # Manual patient erasure (Bronze, Silver, Gold, Neon)
 │   ├── apply_neon_migrations.py          # Applies scripts/migrations/*.sql to Neon
 │   ├── bootstrap_neon_raw_source.py      # Creates the raw source schema and seeds it
+│   ├── diagnose_neon.py                  # Ad-hoc Neon check: lists schemas and target tables
 │   ├── verify_billing_variance.py        # Forensic check of the zero-variance source data
 │   ├── powerbi_device_login.py          # One-time delegated Power BI login (device code) → writes POWERBI_REFRESH_TOKEN
 │   ├── powerbi_verify_refresh.py        # Inspect refresh history + keep the rotated token chain healthy
@@ -95,6 +97,8 @@ healthcare-analytics-lakehouse/
 │   ├── migrations/                       # raw.* watermark column + trigger
 ├── tests/                                # pytest suite (unit + integration markers)
 ├── docs/                                 # Data dictionary, business rules, recorded Iceberg demos
+│   ├── ERASURE.md                        # Manual patient-erasure runbook (Bronze → Gold → Neon)
+│   └── architecture/                     # Conceptual, logical and physical architecture diagrams
 ├── reports/                              # Power BI Project (.pbip) — semantic model + report
 ├── assets/                               # README screenshots
 ├── docker-compose.yaml
@@ -234,6 +238,10 @@ The pipeline itself relies on the same mechanism: `lh.upsert_table` compares the
 
 `revenue_variance = total_billed_amount - treatment_cost` is calculated in `fact_treatment_financials` and independently re-verified in the reconciliation script. Money lives only in the fact of its own grain: `fact_billing` and `fact_billing_treatments` carry `billed_amount`, while `fact_treatment_financials` pre-aggregates billing to `treatment_id` **before** the join and carries `treatment_cost` and `revenue_variance`. A bill-grain fact never carries treatment cost.
 
+Both `fact_billing` and `fact_billing_treatments` exist on purpose at bill grain. `fact_billing` is the complete bill register: it keeps every bill (left join to treatments), carries `billing_status`, and is the table the money measures read (`Total Billed Amount`, `Collection Rate %`, `Outstanding Invoices Amount`). `fact_billing_treatments` is the same bill grain inner-joined to treatments, so it adds `appointment_id` and is kept for visuals that slice bills by treatment or appointment (such as the payment-method and payment-status charts, and `Active Doctors Count`). Both carry the same `billed_amount` for a bill whose treatment exists; a visual must read one of them, never both, or it counts billed money twice.
+
+`fact_treatments` is produced and published to Neon like the other Gold tables, but it is not in the Power BI semantic model. Treatment cost and variance are reported from `fact_treatment_financials`, which holds the same `treatment_cost` at treatment grain.
+
 ### Gold layer as Iceberg tables
 
 Gold is written to Iceberg (`lakehouse.gold.<table>`) with `MERGE INTO` on each table's business key instead of a full overwrite:
@@ -257,8 +265,10 @@ The source tables carry `updated_at timestamptz` (added by `scripts/migrations/0
 - `_source_updated_at` stays in Bronze, and incoming rows are anti-joined on `(_source_updated_at, _row_hash)` so a row already ingested in the window is not appended twice;
 - the run clock captured before the extract is recorded in `lakehouse.bronze._watermarks` (append-only history) only after the Iceberg append succeeded — and also for a quiet table with zero new rows — so a failed write never moves it forward and the window never stalls;
 - a table without `updated_at`, an inspection failure, or an empty watermark history falls back to a full extract instead of failing the run;
-- Silver processes only the keys touched by the current Bronze `_ingestion_run_id` (`latest_bronze(..., run_id=...)`), prunes stale keys only inside that batch and records the touched keys in `silver._changed_keys`, so an unchanged run appends nothing to Bronze and rewrites nothing;
+- Silver processes only the keys touched by the current Bronze `_ingestion_run_id` (`latest_bronze(..., run_id=...)`), prunes stale keys only inside that batch and records the touched keys in `silver._changed_keys`;
 - Gold MERGEs only the keys recorded for the run and deletes scoped keys that left the valid set.
+
+An unchanged run adds no rows to the Bronze data tables and no longer reprocesses history: an empty run-scoped batch skips Silver entirely, so no keys are re-merged and nothing beyond the date spine is republished to Neon. It is not free, though: Bronze writes one watermark row per table per run, Gold rebuilds and republishes dim_date every run, and the maintenance task still rewrites files.
 
 ## Orchestration
 
@@ -281,7 +291,7 @@ does not start. A partial model is never published.
 
 ## Power BI Dashboard
 
-Three interactive pages, built on the Gold star schema — branded header with a live *Data last refreshed* stamp, a dedicated **Filters** panel (Hospital Branch, Payment Method, Insurance Provider, Treatment Type), KPI cards with visible labels and `$K` data labels, plus Refresh / Clear Filters controls:
+Three interactive pages, built on the Gold star schema — a branded header, a dedicated **Filters** panel (Hospital Branch, Payment Method, Insurance Provider, Treatment Type), KPI cards with visible labels and `$K` data labels, plus Refresh / Clear Filters controls:
 
 ### Page 1 — Executive Command Center Overview
 ![Executive Command Center](assets/dashboard_page1_executive.png)
@@ -332,13 +342,13 @@ The automated refresh runs as the **dataset owner** using delegated auth (see Ge
 
 ## Reconciliation & Data Integrity
 
-`04_reconciliation_checks.py` runs as the final gate before any BI refresh, and independently re-verifies (not just trusts) the entire pipeline:
+`04_reconciliation_checks.py` runs after Gold and before `iceberg_maintenance` and the BI refresh, and independently re-verifies (not just trusts) the entire pipeline:
 
 - **Bronze → Silver**: key-level accounting — every business key in the latest Bronze snapshot must be in Silver, or quarantined; row counts and money must balance against that key set
 - **Silver → Gold**: row counts, key parity, per-key value checksums of the copied business columns (so a corrupted non-monetary value fails with the mismatching keys named) and financial sums must match exactly (zero tolerance — this join is lossless by construction)
 - **Formula sanity**: `SUM(revenue_variance)` is independently recomputed as `SUM(billed_amount) - SUM(treatment_cost)` and compared against the stored value
 
-Any mismatch fails the Airflow task immediately, rather than allowing a silently incomplete dataset to reach the dashboard.
+Any mismatch fails the Airflow task immediately, rather than allowing a silently incomplete dataset to reach the dashboard. The final gate before the refresh is `validate_gold_columns`, which checks that every semantic-model table and column exists in the Neon `public` serving tables.
 
 ## Tests
 
@@ -348,7 +358,7 @@ Run the unit suite locally (no MinIO, Neon or Docker needed — local Spark only
 pytest -m "not integration"
 ```
 
-GitHub Actions runs the same command on every push and pull request (`.github/workflows/ci.yml`). Integration tests are marked `integration` and need the full stack: the CI `integration` job brings up the compose stack, creates the warehouse bucket and runs `pytest -m integration`. It is the required status check on `main`.
+GitHub Actions runs the same command on every push and pull request (`.github/workflows/ci.yml`). Integration tests are marked `integration` and need the storage layer: the CI `integration` job brings up the storage layer (postgres, redis, MinIO and the Iceberg REST catalog — not the Airflow services), creates the warehouse bucket and runs `pytest -m integration`. It is the required status check on `main`.
 
 ---
 
@@ -363,6 +373,8 @@ GitHub Actions runs the same command on every push and pull request (`.github/wo
     3. Add a disclaimer in Power BI: "This dataset is used for pipeline demonstration only; gross margin = $0.00 is not realistic for production."
 - **"Capacity Utilization"** is reported as actual doctor workload (appointments, completions, cancellations, no-shows) rather than a percentage against a fixed capacity, since the source data has no explicit daily-capacity target per doctor.
 - **Power BI connectivity**: Power BI Desktop has no native connector for MinIO or generic S3-compatible storage. The Gold layer is therefore written twice — to MinIO (satisfying the lakehouse architecture requirement) and back to Neon Postgres, which is the serving layer Power BI reads through its native PostgreSQL connector. No local file export is produced, so there is no duplicate copy to keep in sync.
+
+A hard delete in the source does not propagate. There is no tombstone, no `is_deleted` column and no delete feed, so a deleted source row stays in Bronze, Silver, Gold and the Neon serving tables indefinitely. Removing a patient is a manual runbook in [docs/ERASURE.md](docs/ERASURE.md), and that runbook now publishes the change to Neon itself.
 
 ## Privacy and PII
 
