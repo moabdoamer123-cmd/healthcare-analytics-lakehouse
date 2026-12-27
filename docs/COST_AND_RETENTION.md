@@ -243,15 +243,16 @@ Fabric (Free) license limits (checked December 2026,
 **Where the DAG's refresh competes with them:** the DAG runs `@daily`, so the
 `power_bi_refresh` task starts **one API refresh per day = 1 of the 8/day quota**
 (measured duration 34.8–35.2 s). Because API and scheduled refreshes share the
-same 8 requests/day, a Power BI-side schedule would spend a second request from
-the same allowance — that is why the README says to keep the dataset schedule
-off (`python scripts/powerbi_refresh_schedule.py --disable`). Retries also spend
-from the quota: `default_args` sets `retries: 3`, so one failed refresh task can
-issue up to 4 refresh requests in a day (1 + 3 retries). Failed requests count
-too: the recorded `proof_run_incremental_20261224` run shows a failed
-`power_bi_refresh` after 508.5 s. Worst case inside this repo: 4 API attempts +
-1 scheduled refresh = 5 of 8 in a day. `powerbi_verify_refresh.py` only reads
-refresh history and does not start a refresh.
+same 8 requests/day, the dataset's own schedule must stay off: it is **disabled**
+now (`python scripts/powerbi_refresh_schedule.py --show` returns `"enabled":
+false`), so it spends no request and `power_bi_refresh` is the only refresh path.
+Retries also spend from the quota: `default_args` sets `retries: 3`, so one failed
+refresh task can issue up to 4 refresh requests in a day (1 + 3 retries). Failed
+requests count too: the recorded `proof_run_incremental_20261224` run shows a
+failed `power_bi_refresh` after 508.5 s. Worst case inside this repo with the
+dataset schedule off: **4 API attempts (1 run + 3 retries) = 4 of 8 in a day**.
+`powerbi_verify_refresh.py` only reads refresh history and does not start a
+refresh.
 
 **Model size:** the semantic model imports the Neon `public` Gold serving
 tables. Those measured 640 KiB / 1,599 rows in total (and `fact_treatments` is
@@ -298,9 +299,10 @@ retention bound stays true.
 | FAIL | 90 % and above (921.6 MiB and above) | exit code 1; the Free plan wall is close |
 
 Why these numbers: the Neon Free plan fails writes at 100 % (1 GiB), so WARN at
-70 % leaves room to act and FAIL at 90 % stops the run before the wall. The limit
-and the fractions can be overridden with `NEON_STORAGE_LIMIT_BYTES`,
-`NEON_STORAGE_WARN_FRACTION` and `NEON_STORAGE_FAIL_FRACTION`.
+70 % leaves room to act and FAIL at 90 % leaves a 10 % margin before the next
+write hits the wall. The limit and the fractions can be overridden with
+`NEON_STORAGE_LIMIT_BYTES`, `NEON_STORAGE_WARN_FRACTION` and
+`NEON_STORAGE_FAIL_FRACTION`.
 
 - The script is **read-only**: one `SELECT pg_database_size(current_database())`,
   then it prints `used / percent / headroom`.
@@ -312,7 +314,14 @@ and the fractions can be overridden with `NEON_STORAGE_LIMIT_BYTES`,
 
 - It is also called from `04_reconciliation_checks.py` inside the daily
   `reconciliation_checks` task (task order unchanged): the same thresholds
-  produce a PASS at OK/WARN and **fail the run at FAIL**.
+  produce a PASS at OK/WARN and **fail the run at FAIL**. That task runs after
+  `gold_transformations`, so the guardrail **does not prevent Gold from writing
+to Neon in the same run**. What it does at FAIL is stop the remaining tasks
+  (`iceberg_maintenance`, `validate_gold_columns` and `power_bi_refresh`), fail
+  the run and raise the failure alert, so the dashboard is not refreshed from a
+  nearly full database and the operator can free space before the next run.
+- When the `NEON_*` connection variables are not set, the check is skipped with
+  one clear `SKIP` message instead of raising.
 - Run it by hand with `python scripts/check_storage_budget.py` (Neon env vars
   set), or offline with `python scripts/check_storage_budget.py --size-bytes N`
   to test a projected size.

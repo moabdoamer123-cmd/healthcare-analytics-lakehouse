@@ -444,7 +444,9 @@ the layers as isolated.
 A normal `DELETE` in the source is a soft delete (see Known Limitations). Erasure removes a
 person's PII completely, including the raw rows that Bronze and Silver keep: it is a
 manual runbook ([docs/ERASURE.md](docs/ERASURE.md)), not a DAG task. Run
-`python scripts/09_erase_patient.py <patient_id>` to delete the patient from Bronze, Silver
-and `dim_patients`, point fact rows at the `-1` sentinel so money totals survive, then expire
-snapshots with `python scripts/07_iceberg_maintenance.py --older-than-days 0` so time travel
-cannot restore the erased row. Snapshot expiration is irreversible.
+`python scripts/09_erase_patient.py <patient_id>`: it scrubs the patient's `raw.patients`
+row (PII columns set to `NULL`, `deleted_at` set, `updated_at` bumped — so the next extract
+cannot bring the PII back), deletes the patient from Bronze, Silver and `dim_patients`,
+points fact rows at the `-1` sentinel so money totals survive, and publishes the change to
+Neon. Then expire snapshots with `python scripts/07_iceberg_maintenance.py --older-than-days 0`
+so time travel cannot restore the erased row. Snapshot expiration is irreversible.
